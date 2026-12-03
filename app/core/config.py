@@ -102,8 +102,8 @@ class Settings(BaseSettings):
     OLLAMA_HOST: str = "localhost"
     OLLAMA_PORT: int = 11434
     OLLAMA_MODEL_OCR: str = "glm-ocr:latest"
-    OLLAMA_OCR_NUM_CTX: int = Field(default=16384, gt=0)
-    OLLAMA_OCR_NUM_PREDICT: int = Field(default=8192, gt=0)
+    OLLAMA_OCR_NUM_CTX: int = Field(default=24576, gt=0)
+    OLLAMA_OCR_NUM_PREDICT: int = Field(default=12288, gt=0)
     OLLAMA_MODEL_FORMAT: str = "qwen3.5:9b"
     OLLAMA_MODEL_TRANSLATION: str = "qwen3.5:27b"
     OLLAMA_MODEL_CLEANER: str = "qwen3.5:9b"

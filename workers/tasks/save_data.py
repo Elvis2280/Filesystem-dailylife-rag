@@ -1,5 +1,6 @@
 import logging
 import re
+from time import perf_counter
 from uuid import UUID
 
 from celery import Task
@@ -26,9 +27,9 @@ from app.services.rag.qdrant_client import (
     upsert_embeddings,
 )
 from app.services.storage.object_storage import get_text
+from app.services.storage.events import DocumentCancellationRequested, elapsed_label
 from workers.celery_app import celery_app
 from workers.tasks.file_pipeline import (
-    DocumentCancellationRequested,
     _publish_status,
     document_worker_lock,
     record_pipeline_failure,
@@ -222,6 +223,8 @@ def run_indexing(
                 total_pages: int | None = None,
                 status: str = FileStatus.INDEXING.value,
                 db_session: Session | None = None,
+                *,
+                event_status: str | None = None,
             ) -> None:
                 nonlocal current_stage, current_page
                 current_stage, current_page = stage, page_number
@@ -237,6 +240,7 @@ def run_indexing(
                     total_pages=total_pages,
                     status=status,
                     db_session=db_session,
+                    event_status=event_status,
                 )
 
             page_count = document.page_count
@@ -266,10 +270,11 @@ def run_indexing(
             if not target_collections:
                 raise ValueError("At least one Qdrant collection must be targeted")
             for page in range(1, page_count + 1):
+                page_label = f"Page {page} of {page_count}"
                 publish_status(
                     document_id,
                     FilePipelineStage.COLLECTING_DATA,
-                    message=f"Collecting data on page {page} of {page_count}...",
+                    message=f"{page_label} · Loading OCR and both language versions",
                     page_number=page,
                     total_pages=page_count,
                     db_session=db_session,
@@ -280,13 +285,21 @@ def run_indexing(
                 )
 
                 raw_text = _read_text(ocr_key, f"OCR page {page}")
+                original_ocr = raw_text
                 english_markdown = _read_text(english_key, f"English page {page}")
                 japanese_markdown = _read_text(japanese_key, f"Japanese page {page}")
 
                 publish_status(
                     document_id,
                     FilePipelineStage.PREPARING_DATA,
-                    message=f"Preparing data on page {page} of {page_count}...",
+                    message=(
+                        f"{page_label} · Page files verified. "
+                        + (
+                            "Cleaning the text"
+                            if clean_source_text
+                            else "Preparing the text"
+                        )
+                    ),
                     page_number=page,
                     total_pages=page_count,
                     db_session=db_session,
@@ -319,6 +332,15 @@ def run_indexing(
                             collection_name,
                         )
                     empty_pages += 1
+                    publish_status(
+                        document_id,
+                        FilePipelineStage.PREPARING_DATA,
+                        message=f"{page_label} · Indexing skipped. No text remained after preparation.",
+                        page_number=page,
+                        total_pages=page_count,
+                        db_session=db_session,
+                        event_status="page_index_skipped",
+                    )
                     logger.info(
                         "save_data: page %d for document %s has no content "
                         "after cleaning; skipping",
@@ -346,6 +368,15 @@ def run_indexing(
                             collection_name,
                         )
                     empty_pages += 1
+                    publish_status(
+                        document_id,
+                        FilePipelineStage.PREPARING_DATA,
+                        message=f"{page_label} · Indexing skipped. No searchable English text.",
+                        page_number=page,
+                        total_pages=page_count,
+                        db_session=db_session,
+                        event_status="page_index_skipped",
+                    )
                     logger.info(
                         "save_data: page %d for document %s has no English "
                         "chunks; skipping",
@@ -356,6 +387,16 @@ def run_indexing(
                 chunk_data = [record[0] for record in chunk_records]
                 retrieval_data = [record[1] for record in chunk_records]
                 section_data = [record[2] for record in chunk_records]
+                publish_status(
+                    document_id,
+                    FilePipelineStage.PREPARING_DATA,
+                    message=f"{page_label} · {len(chunk_data):,} chunks ready. Generating embeddings",
+                    page_number=page,
+                    total_pages=page_count,
+                    db_session=db_session,
+                    event_status="embedding_started",
+                )
+                started_at = perf_counter()
                 embedding_data = embedding(retrieval_data, model_name=embedding_model)
 
                 logger.info(
@@ -372,7 +413,10 @@ def run_indexing(
                 publish_status(
                     document_id,
                     FilePipelineStage.SAVING_DATA,
-                    message=f"Saving vectors for page {page} of {page_count}...",
+                    message=(
+                        f"{page_label} · Generated {len(embedding_data):,} embeddings "
+                        f"in {elapsed_label(perf_counter() - started_at)}. Saving to search"
+                    ),
                     page_number=page,
                     total_pages=page_count,
                     db_session=db_session,
@@ -388,14 +432,29 @@ def run_indexing(
                         retrieval_texts=retrieval_data,
                         document_title=document_title,
                         section_titles=section_data,
-                        raw_ocr=raw_text,
+                        raw_ocr=original_ocr,
                         japanese_text=japanese_markdown,
                         collection_name=collection_name,
                     )
                 indexed_pages += 1
                 indexed_chunks += len(chunk_data)
+                publish_status(
+                    document_id,
+                    FilePipelineStage.SAVING_DATA,
+                    message=f"{page_label} · Saved {len(chunk_data):,} searchable chunks",
+                    page_number=page,
+                    total_pages=page_count,
+                    db_session=db_session,
+                    event_status="page_indexed",
+                )
 
-            current_stage, current_page = FilePipelineStage.SAVING_DATA, None
+            publish_status(
+                document_id,
+                FilePipelineStage.SAVING_DATA,
+                message="Removing search entries for pages outside the current document.",
+                total_pages=page_count,
+                db_session=db_session,
+            )
             for collection_name in target_collections:
                 delete_document_embeddings_after_page(
                     document_id,
@@ -405,16 +464,12 @@ def run_indexing(
 
             publish_status(
                 document_id,
-                FilePipelineStage.SAVING_DATA,
-                message="Saving data to vector store...",
-                total_pages=page_count,
-                db_session=db_session,
-            )
-
-            publish_status(
-                document_id,
                 FilePipelineStage.COMPLETED,
-                message=f"Vector indexing finished for {page_count} pages.",
+                message=(
+                    f"Document ready for search · {indexed_pages:,} of {page_count:,} "
+                    f"pages indexed · {indexed_chunks:,} searchable chunks"
+                    + (f" · {empty_pages:,} pages skipped" if empty_pages else "")
+                ),
                 total_pages=page_count,
                 status=FileStatus.COMPLETED.value,
                 db_session=db_session,

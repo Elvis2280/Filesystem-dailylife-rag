@@ -29,6 +29,10 @@ class OllamaGenerationError(RuntimeError):
     """Raised when Ollama rejects a generation request permanently."""
 
 
+class OllamaOutputLimitError(OllamaGenerationError):
+    """Raised when Ollama stops generation at the output token limit."""
+
+
 class OllamaClient:
     """Async HTTP client for Ollama server communication.
 
@@ -112,14 +116,37 @@ class OllamaClient:
             return details
 
     async def embed(self, model: str, message: str) -> list[float]:
+        embeddings = await self.embed_many(model, [message])
+        return embeddings[0]
+
+    async def embed_many(self, model: str, messages: list[str]) -> list[list[float]]:
+        """Embed several retrieval phrases with one Ollama request."""
+        if not messages or any(not message.strip() for message in messages):
+            raise ValueError("Embedding input must contain non-empty messages")
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             try:
                 response = await client.post(
                     f"{self.base_url}/api/embed",
-                    json={"model": model, "input": [message]},
+                    json={"model": model, "input": messages},
                 )
                 response.raise_for_status()
-                return response.json()["embeddings"][0]
+                embeddings = response.json()["embeddings"]
+                if (
+                    not isinstance(embeddings, list)
+                    or len(embeddings) != len(messages)
+                    or any(
+                        not isinstance(vector, list)
+                        or not vector
+                        or any(
+                            not isinstance(value, int | float)
+                            or isinstance(value, bool)
+                            for value in vector
+                        )
+                        for vector in embeddings
+                    )
+                ):
+                    raise ValueError("Ollama returned invalid embedding vectors")
+                return embeddings
             except httpx.HTTPStatusError as exc:
                 _raise_ollama_http_error(exc, operation="embedding")
             except httpx.TimeoutException as exc:
@@ -143,6 +170,8 @@ class OllamaClient:
         temperature: float = 0,
         think: bool = False,
         response_format: str | dict[str, Any] | None = None,
+        *,
+        require_complete: bool = False,
     ) -> str:
         """Send an async chat request to Ollama with model, prompt, and optional image.
 
@@ -156,6 +185,7 @@ class OllamaClient:
             image_base64: Base64-encoded image string. If None, a text-only
                 request is sent.
             think: Whether Ollama should enable the model's thinking mode.
+            require_complete: Reject output cut off by the token limit.
 
         Returns:
             Generated text response from the model.
@@ -190,13 +220,19 @@ class OllamaClient:
                 response.raise_for_status()
                 payload = response.json()
                 logger.info(
-                    "Ollama generation model=%s load_ns=%s prompt_eval_ns=%s eval_ns=%s output_tokens=%s",
+                    "Ollama generation model=%s done_reason=%s load_ns=%s "
+                    "prompt_eval_ns=%s eval_ns=%s output_tokens=%s",
                     model,
+                    payload.get("done_reason"),
                     payload.get("load_duration"),
                     payload.get("prompt_eval_duration"),
                     payload.get("eval_duration"),
                     payload.get("eval_count"),
                 )
+                if require_complete and payload.get("done_reason") == "length":
+                    raise OllamaOutputLimitError(
+                        f"Ollama reached the generation limit of {num_predict} tokens"
+                    )
                 return payload.get("message", {}).get("content", "")
             except httpx.HTTPStatusError as e:
                 _raise_ollama_http_error(e, operation="generation")
@@ -208,6 +244,8 @@ class OllamaClient:
                 raise OllamaTransientError(
                     f"Could not reach Ollama for generation: {e}"
                 ) from e
+            except OllamaOutputLimitError:
+                raise
             except Exception as e:
                 raise OllamaGenerationError(f"Ollama generation failed: {e}") from e
 

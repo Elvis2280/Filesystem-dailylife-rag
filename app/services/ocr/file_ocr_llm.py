@@ -9,34 +9,172 @@ from time import perf_counter
 from typing import Any
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageOps
 
 from app.core.config import settings
 from app.core.prompts import OCR_PROMPT
 from app.services.ai.model_preferences import ModelRole, get_model_name_sync
+from app.services.document_contacts import labeled_phone_fields
 
 logger = logging.getLogger("memory_rag.ocr")
 NATIVE_OCR_PROMPT = "Text Recognition:"
-_RETRY_IMAGE_SIZE = (1600, 1600)
-_CONTEXT_RESERVE = 512
+_REGION_TOKEN_LIMIT = 8192
+_MIN_REGION_HEIGHT = 64
+_MAX_OVERLAP_LINES = 8
 
 
-def _read_ocr_image(
-    source: str | Path | bytes, *, resize: bool = False
-) -> tuple[str, int, int]:
+def recover_license_phone_fields(
+    image_path: Path,
+    text: str,
+    *,
+    model_name: str,
+    document_id: str,
+    page_number: int,
+    on_recovery: Callable[[], None],
+) -> str:
+    """Recover missing contact rows from the Dubai Commercial License layout."""
+    layout_text = " ".join(text.casefold().split())
+    if page_number != 1 or not all(
+        marker in layout_text
+        for marker in ("dubai", "commercial license", "license members", "fax")
+    ):
+        return text
+    missing = {"phone", "mobile"} - labeled_phone_fields(text).keys()
+    if not missing:
+        return text
+
+    # This template puts the labeled Phone, Fax and Mobile rows below the
+    # activity table on the left. Keep the original pixels for small digits.
+    on_recovery()
+    try:
+        with Image.open(image_path) as original:
+            with ImageOps.exif_transpose(original) as image:
+                width, height = image.size
+                with image.crop(
+                    (
+                        round(width * 0.04),
+                        round(height * 0.635),
+                        round(width * 0.53),
+                        round(height * 0.735),
+                    )
+                ) as crop, BytesIO() as encoded:
+                    crop.save(encoded, format="PNG")
+                    recovered_text = extract_image_text(
+                        encoded.getvalue(),
+                        model_name=model_name,
+                        document_id=document_id,
+                        page_number=page_number,
+                    )
+    except (OSError, RuntimeError):
+        logger.warning(
+            "Could not recover contact fields document=%s page=%d",
+            document_id,
+            page_number,
+        )
+        return text
+
+    recovered = labeled_phone_fields(recovered_text)
+    additions = []
+    for kind, label in (("phone", "Phone No"), ("mobile", "Mobile No")):
+        values = recovered.get(kind, [])
+        if kind in missing and len(values) == 1:
+            additions.append(f"{label}: {values[0]}")
+    if not additions:
+        return text
+    logger.info(
+        "Recovered %d labeled contact fields document=%s page=%d",
+        len(additions),
+        document_id,
+        page_number,
+    )
+    return text.rstrip() + "\n\nLicense contact details\n" + "\n".join(additions)
+
+
+class _OcrAttemptError(RuntimeError):
+    """One inference request did not produce a usable transcription."""
+
+
+class _OcrLimitError(_OcrAttemptError):
+    """The image needs a smaller region to fit or finish transcription."""
+
+
+def _read_ocr_image(source: str | Path | bytes) -> tuple[bytes, tuple[int, int]]:
     try:
         image_bytes = source if isinstance(source, bytes) else Path(source).read_bytes()
         with Image.open(BytesIO(image_bytes)) as image:
-            width, height = image.size
-            if resize and max(width, height) > max(_RETRY_IMAGE_SIZE):
-                with image.convert("RGB") as resized, BytesIO() as output:
-                    resized.thumbnail(_RETRY_IMAGE_SIZE, Image.Resampling.LANCZOS)
-                    resized.save(output, format="PNG")
-                    image_bytes = output.getvalue()
-                    width, height = resized.size
+            return image_bytes, image.size
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         raise RuntimeError(f"Could not read OCR image: {exc}") from exc
-    return base64.b64encode(image_bytes).decode("ascii"), width, height
+
+
+def _horizontal_split(image: Image.Image) -> tuple[int, int]:
+    """Choose a quiet horizontal seam, or overlap a cut through content."""
+    width, height = image.size
+    midpoint = height // 2
+    with image.convert("L") as grayscale:
+        with grayscale.point(
+            [255 if value < 245 else 0 for value in range(256)]
+        ) as ink:
+            first = max(_MIN_REGION_HEIGHT, height // 3)
+            last = min(height - _MIN_REGION_HEIGHT, 2 * height // 3)
+            for row in sorted(range(first, last + 1), key=lambda y: abs(y - midpoint)):
+                with ink.crop((0, row - 2, width, row + 2)) as band:
+                    if band.getbbox() is None:
+                        return row, 0
+    return midpoint, min(64, max(1, height // 32))
+
+
+def _join_regions(top: str, bottom: str, *, overlapped: bool) -> str:
+    if overlapped and top and bottom:
+        top_lines = top.splitlines()
+        bottom_lines = bottom.splitlines()
+        max_match = min(len(top_lines), len(bottom_lines), _MAX_OVERLAP_LINES)
+        for length in range(max_match, 0, -1):
+            tail = [line.strip() for line in top_lines[-length:]]
+            if any(tail) and tail == [line.strip() for line in bottom_lines[:length]]:
+                bottom = "\n".join(bottom_lines[length:]).lstrip("\n")
+                break
+    return "\n".join(text for text in (top, bottom) if text)
+
+
+def _transcribe_regions(
+    image: Image.Image,
+    recognize: Callable[[Image.Image, str], str],
+    *,
+    prefix: str = "",
+) -> str:
+    if image.height < 2 * _MIN_REGION_HEIGHT:
+        raise _OcrAttemptError(
+            f"OCR region {prefix or 'page'} is too short to split ({image.height}px)"
+        )
+    width, height = image.size
+    seam, overlap = _horizontal_split(image)
+    results = []
+    for label, start, end in (
+        ("top", 0, seam + overlap),
+        ("bottom", seam - overlap, height),
+    ):
+        region = f"{prefix}/{label}" if prefix else label
+        with image.crop((0, start, width, end)) as crop:
+            # An empty OCR response on a nonuniform crop could be missing text.
+            if all(low == high for low, high in crop.getextrema()):
+                results.append("")
+                continue
+            try:
+                results.append(recognize(crop, region).strip("\r\n"))
+            except _OcrAttemptError as exc:
+                if (
+                    isinstance(exc, _OcrLimitError)
+                    and not prefix
+                    and crop.height >= 2 * _MIN_REGION_HEIGHT
+                ):
+                    results.append(_transcribe_regions(crop, recognize, prefix=region))
+                else:
+                    raise _OcrAttemptError(
+                        f"OCR region {region} failed: {exc}"
+                    ) from exc
+    top, bottom = results
+    return _join_regions(top, bottom, overlapped=overlap > 0)
 
 
 def _request_ocr(
@@ -92,6 +230,7 @@ def extract_image_text(
     document_id: str | None = None,
     page_number: int | None = None,
     on_retry: Callable[[], None] | None = None,
+    on_region: Callable[[str], None] | None = None,
 ) -> str:
     """Return a complete transcription or raise with the final failure reason."""
     model = model_name or get_model_name_sync(ModelRole.OCR)
@@ -99,118 +238,129 @@ def extract_image_text(
     native = family == "glm-ocr"
     num_ctx = settings.OLLAMA_OCR_NUM_CTX
     num_predict = settings.OLLAMA_OCR_NUM_PREDICT
-    encoded, width, height = _read_ocr_image(image_path)
+    image_bytes, image_size = _read_ocr_image(image_path)
     context = f"document={document_id} page={page_number} model={model}"
-    last_error: Exception | None = None
-    reason = "OCR returned no response"
+    subject = (
+        f" for page {page_number} of document {document_id}"
+        if page_number is not None and document_id is not None
+        else ""
+    )
 
     # Use the complete URL to preserve a configured reverse proxy path prefix.
     with httpx.Client(
         base_url=settings.inference_url, timeout=settings.inference_timeout
     ) as client:
-        for attempt in (1, 2):
+
+        def transcribe(
+            data: bytes, dimensions: tuple[int, int], target: str, output_limit: int
+        ) -> str:
             started = perf_counter()
-            retry = attempt == 1
             logger.info(
-                "OCR request %s attempt=%d dimensions=%dx%d mode=%s "
+                "OCR request %s %s dimensions=%dx%d mode=%s "
                 "num_ctx=%d num_predict=%d",
                 context,
-                attempt,
-                width,
-                height,
+                target,
+                *dimensions,
                 "native" if native else "chat",
                 num_ctx,
-                num_predict,
+                output_limit,
             )
             try:
                 result = _request_ocr(
                     client,
                     model=model,
                     native=native,
-                    image=encoded,
+                    image=base64.b64encode(data).decode("ascii"),
                     num_ctx=num_ctx,
-                    num_predict=num_predict,
+                    num_predict=output_limit,
                 )
+            except httpx.TimeoutException as exc:
+                raise _OcrAttemptError(
+                    "Ollama OCR request timed out after "
+                    f"{settings.inference_timeout} seconds"
+                ) from exc
             except (httpx.HTTPError, RuntimeError) as exc:
-                last_error = exc
-                reason = str(exc)
-                if isinstance(exc, httpx.TimeoutException):
-                    reason = (
-                        "Ollama OCR request timed out after "
-                        f"{settings.inference_timeout} seconds"
-                    )
-                repeated_tokens = "token repeat limit reached" in reason.casefold()
-                if retry and native and repeated_tokens:
-                    encoded, width, height = _read_ocr_image(image_path, resize=True)
-            else:
-                last_error = None
-                content = result.get("response")
-                if not native:
-                    message = result.get("message")
-                    content = (
-                        message.get("content") if isinstance(message, dict) else None
-                    )
-                text = content if isinstance(content, str) else ""
-                done_reason = result.get("done_reason")
-                input_tokens = result.get("prompt_eval_count")
-                output_tokens = result.get("eval_count")
-                logger.info(
-                    "OCR response %s attempt=%d elapsed_seconds=%.3f "
-                    "done=%s done_reason=%s input_tokens=%s output_tokens=%s "
-                    "chars=%d blank=%s",
-                    context,
-                    attempt,
-                    perf_counter() - started,
-                    result.get("done"),
-                    done_reason,
-                    input_tokens,
-                    output_tokens,
-                    len(text),
-                    not text.strip(),
-                )
-                if done_reason == "length":
-                    reason = (
-                        f"Ollama reached the OCR length limit (num_ctx={num_ctx}, "
-                        f"num_predict={num_predict}, input_tokens={input_tokens}, "
-                        f"output_tokens={output_tokens})"
-                    )
-                    if retry and isinstance(input_tokens, int) and input_tokens > 0:
-                        retry_budget = min(
-                            num_predict * 2, num_ctx - input_tokens - _CONTEXT_RESERVE
-                        )
-                        retry = retry_budget > num_predict
-                        if retry:
-                            num_predict = retry_budget
-                    else:
-                        retry = False
-                elif result.get("done") is not True or done_reason != "stop":
-                    reason = (
-                        "Ollama OCR response did not finish normally "
-                        f"(done_reason={done_reason})"
-                    )
-                elif not text.strip():
-                    reason = "OCR returned empty or whitespace-only text"
-                else:
-                    logger.debug("OCR text %s preview=%r", context, text[:500])
-                    return text
+                if "token repeat limit reached" in str(exc).casefold():
+                    raise _OcrLimitError(str(exc)) from exc
+                raise _OcrAttemptError(str(exc)) from exc
 
-            logger.warning(
-                "OCR attempt failed %s attempt=%d elapsed_seconds=%.3f reason=%s",
+            content = result.get("response")
+            if not native:
+                message = result.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+            text = content if isinstance(content, str) else ""
+            done_reason = result.get("done_reason")
+            input_tokens = result.get("prompt_eval_count")
+            output_tokens = result.get("eval_count")
+            logger.info(
+                "OCR response %s %s elapsed_seconds=%.3f "
+                "done=%s done_reason=%s input_tokens=%s output_tokens=%s "
+                "chars=%d blank=%s",
                 context,
-                attempt,
+                target,
                 perf_counter() - started,
-                reason,
+                result.get("done"),
+                done_reason,
+                input_tokens,
+                output_tokens,
+                len(text),
+                not text.strip(),
             )
-            if not retry:
-                break
-            if on_retry is not None:
-                on_retry()
+            if done_reason == "length":
+                raise _OcrLimitError(
+                    f"Ollama reached the OCR length limit (num_ctx={num_ctx}, "
+                    f"num_predict={output_limit}, input_tokens={input_tokens}, "
+                    f"output_tokens={output_tokens})"
+                )
+            if result.get("done") is not True or done_reason != "stop":
+                raise _OcrAttemptError(
+                    f"Ollama OCR response did not finish normally (done_reason={done_reason})"
+                )
+            if not text.strip():
+                raise _OcrAttemptError("OCR returned empty or whitespace-only text")
+            logger.debug("OCR text %s %s preview=%r", context, target, text[:500])
+            return text
 
-    subject = (
-        f" for page {page_number} of document {document_id}"
-        if page_number is not None and document_id is not None
-        else ""
-    )
-    attempts = "1 attempt" if attempt == 1 else "2 attempts"
-    error = f"OCR failed{subject} after {attempts}: {reason}"
-    raise RuntimeError(error) from last_error
+        def recognize_crop(crop: Image.Image, region: str) -> str:
+            if on_region is not None:
+                on_region(region)
+            with BytesIO() as output:
+                crop.save(output, format="PNG")
+                return transcribe(
+                    output.getvalue(),
+                    crop.size,
+                    f"region={region}",
+                    min(num_predict, _REGION_TOKEN_LIMIT),
+                )
+
+        for attempt in (1, 2):
+            try:
+                return transcribe(
+                    image_bytes, image_size, f"attempt={attempt}", num_predict
+                )
+            except _OcrLimitError as exc:
+                logger.warning("Switching to OCR regions %s: %s", context, exc)
+                try:
+                    with Image.open(BytesIO(image_bytes)) as original:
+                        with ImageOps.exif_transpose(original) as oriented:
+                            with oriented.convert("RGB") as image:
+                                text = _transcribe_regions(image, recognize_crop)
+                    if not text:
+                        raise _OcrAttemptError("All OCR regions were blank")
+                    return text
+                except (_OcrAttemptError, OSError) as region_error:
+                    raise RuntimeError(
+                        f"OCR failed{subject} during region fallback: {region_error}"
+                    ) from region_error
+            except _OcrAttemptError as exc:
+                logger.warning(
+                    "OCR attempt failed %s attempt=%d reason=%s", context, attempt, exc
+                )
+                if attempt == 2:
+                    raise RuntimeError(
+                        f"OCR failed{subject} after 2 attempts: {exc}"
+                    ) from exc
+                if on_retry is not None:
+                    on_retry()
+
+    raise RuntimeError(f"OCR failed{subject}: no transcription")

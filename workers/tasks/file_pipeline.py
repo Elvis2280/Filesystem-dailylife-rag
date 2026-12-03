@@ -4,6 +4,7 @@ import tempfile
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Iterator
 from uuid import UUID
 
@@ -26,7 +27,10 @@ from app.models.document_split import DocumentSplitModel
 from app.models.workspace import WorkspaceModel
 from app.services.ai.model_preferences import ModelRole, get_model_names_sync
 from app.services.format.format import format_all_markdown
-from app.services.ocr.file_ocr_llm import extract_image_text
+from app.services.ocr.file_ocr_llm import (
+    extract_image_text,
+    recover_license_phone_fields,
+)
 from app.services.rag.qdrant_client import delete_document_embeddings
 from app.services.storage.document_sync import (
     convert_to_images,
@@ -34,6 +38,12 @@ from app.services.storage.document_sync import (
     ensure_pdf_in_workspace,
     processing_splits,
     save_ocr_page,
+)
+from app.services.storage.events import (
+    DocumentCancellationRequested,
+    add_document_event,
+    commit_document_events,
+    notify_document_events,
 )
 from app.services.storage.file_metadata import document_object_prefix
 from app.services.storage.object_storage import (
@@ -74,10 +84,6 @@ def try_document_worker_lock(document_id: str) -> Iterator[bool]:
                 lock_connection.commit()
 
 
-class DocumentCancellationRequested(RuntimeError):
-    """Raised when a worker reaches a checkpoint after cancellation was requested."""
-
-
 def _publish_status(
     document_id: str,
     stage: FilePipelineStage,
@@ -88,34 +94,9 @@ def _publish_status(
     total_pages: int | None = None,
     status: str = "PROGRESS",
     db_session: Session | None = None,
+    *,
+    event_status: str | None = None,
 ) -> None:
-    payload = {
-        "status": status,
-        "step": stage.step_number,
-        "stepTotal": stage.step_total,
-        "stage": stage.value,
-        "message": message or stage.message,
-        "document_id": document_id,
-        "original_filename": original_filename,
-        "workspace_name": workspace_name,
-        "page_number": page_number,
-        "total_pages": total_pages,
-        "timestamp": datetime.now().isoformat(),
-    }
-
-    def publish_redis_status() -> None:
-        try:
-            redis_client.publish(
-                f"document_updates:{document_id}",
-                json.dumps(payload),
-            )
-        except Exception as e:
-            logging.getLogger("memory_rag.pipeline").warning(
-                "Failed to publish status to Redis for document %s: %s",
-                document_id,
-                e,
-            )
-
     if db_session is not None:
         result = db_session.execute(
             update(Document)
@@ -132,23 +113,31 @@ def _publish_status(
                 f"Document {document_id} was cancelled or deleted"
             )
         document = db_session.get(Document, UUID(document_id))
-        event = DocumentEventModel(
+        add_document_event(
+            db_session,
             document_id=UUID(document_id),
             workspace_id=document.workspace_id,
-            status=status,
-            stage=stage.value,
+            status=event_status or status,
+            stage=stage,
             step=stage.step,
             message=message or stage.message,
             page_number=page_number,
             total_pages=total_pages,
         )
-        db_session.add(event)
-        # Publish while the row lock from the conditional UPDATE is held, so a
-        # later cancellation event cannot be followed by stale worker progress.
-        publish_redis_status()
-        db_session.commit()
+        commit_document_events(db_session, document_id)
     else:
-        publish_redis_status()
+        notify_document_events(document_id)
+    logging.getLogger("memory_rag.pipeline").info(
+        "Document %s workspace=%s file=%s stage=%s status=%s page=%s/%s %s",
+        document_id,
+        workspace_name,
+        original_filename,
+        stage.value,
+        event_status or status,
+        page_number,
+        total_pages,
+        message or stage.message,
+    )
 
 
 def record_pipeline_failure(
@@ -266,7 +255,7 @@ def _prepare_replacement(
             total_pages=document.page_count,
         )
     )
-    db_session.commit()
+    commit_document_events(db_session, document_id)
     logging.getLogger("memory_rag.pipeline").info(
         "Removed stale artifacts for replacement document %s", document_id
     )
@@ -365,8 +354,11 @@ def _run_file_pipeline(
             def progress(
                 next_stage: FilePipelineStage,
                 message: str,
-                status: FileStatus,
+                status: FileStatus | None = None,
                 page: int | None = None,
+                *,
+                event_status: str | None = None,
+                total_pages: int | None = None,
             ) -> None:
                 nonlocal stage, current_page
                 stage, current_page = next_stage, page
@@ -377,9 +369,12 @@ def _run_file_pipeline(
                     workspace_name,
                     message=message,
                     page_number=page,
-                    total_pages=document.page_count,
-                    status=status.value,
+                    total_pages=total_pages
+                    if total_pages is not None
+                    else document.page_count,
+                    status=status.value if status is not None else document.status,
                     db_session=db_session,
+                    event_status=event_status,
                 )
                 task.update_state(state="PROGRESS", meta={"stage": stage.value})
 
@@ -438,10 +433,32 @@ def _run_file_pipeline(
                         )
                     source = make_pdf()
                 stage, current_page = FilePipelineStage.IMAGE_CONVERSION, page
-                return convert_to_images(document_id, db_session)
+                return convert_to_images(
+                    document_id,
+                    db_session,
+                    on_render=lambda number, total: progress(
+                        FilePipelineStage.IMAGE_CONVERSION,
+                        f"Page {number} of {total} · Rendering image",
+                        page=number,
+                        total_pages=total,
+                        event_status="image_rendering",
+                    ),
+                )
 
             if not direct_image and not is_pdf and source.id == document.id:
                 source = make_pdf()
+            else:
+                if direct_image:
+                    message = "The upload is an image. PDF conversion skipped."
+                elif is_pdf:
+                    message = "The upload is already a PDF. Conversion skipped."
+                else:
+                    message = "Reusing the saved converted PDF."
+                progress(
+                    FilePipelineStage.PDF_CONVERSION,
+                    message,
+                    event_status="pdf_conversion_skipped",
+                )
 
             expected_pages = 1 if direct_image else source.page_count
             splits = processing_splits(source, db_session)
@@ -459,6 +476,12 @@ def _run_file_pipeline(
             ):
                 splits = render_missing_pages()
                 expected_pages = source.page_count or len(splits)
+            elif not direct_image:
+                progress(
+                    FilePipelineStage.IMAGE_CONVERSION,
+                    f"Found {len(splits):,} saved page image records.",
+                    event_status="page_images_reused",
+                )
 
             if not expected_pages or [split.page_number for split in splits] != list(
                 range(1, expected_pages + 1)
@@ -473,6 +496,12 @@ def _run_file_pipeline(
                     page = split.page_number
                     stage, current_page = FilePipelineStage.OCR_PROCESSING, page
                     if resume and _usable_ocr(split.ocr_storage_key):
+                        progress(
+                            FilePipelineStage.OCR_PROCESSING,
+                            f"Page {page} of {expected_pages} · Reusing saved OCR",
+                            page=page,
+                            event_status="ocr_reused",
+                        )
                         continue
                     if not object_exists(split.storage_key):
                         if direct_image:
@@ -482,7 +511,7 @@ def _run_file_pipeline(
                         render_missing_pages(page)
                     progress(
                         FilePipelineStage.OCR_PROCESSING,
-                        f"Processing page {page} of {expected_pages}...",
+                        f"Page {page} of {expected_pages} · Reading text from the page image",
                         FileStatus.OCR_STARTED,
                         page,
                     )
@@ -498,12 +527,49 @@ def _run_file_pipeline(
                             page,
                         )
 
+                    using_regions = False
+
+                    def publish_region(region: str) -> None:
+                        nonlocal using_regions
+                        if not using_regions:
+                            progress(
+                                FilePipelineStage.OCR_PROCESSING,
+                                f"Page {page} of {expected_pages} · Full-page OCR hit a "
+                                "limit. Reading smaller regions.",
+                                FileStatus.OCR_STARTED,
+                                page,
+                                event_status="ocr_region_fallback",
+                            )
+                            using_regions = True
+                        progress(
+                            FilePipelineStage.OCR_PROCESSING,
+                            f"OCR region {region} on page {page} of {expected_pages}...",
+                            FileStatus.OCR_STARTED,
+                            page,
+                        )
+
+                    ocr_started_at = perf_counter()
                     text = extract_image_text(
                         image_path,
                         model_name=ocr_model,
                         document_id=document_id,
                         page_number=page,
                         on_retry=publish_retry,
+                        on_region=publish_region,
+                    )
+                    text = recover_license_phone_fields(
+                        image_path,
+                        text,
+                        model_name=ocr_model,
+                        document_id=document_id,
+                        page_number=page,
+                        on_recovery=lambda: progress(
+                            FilePipelineStage.OCR_PROCESSING,
+                            f"Page {page} of {expected_pages} · Checking the license contact block",
+                            FileStatus.OCR_STARTED,
+                            page,
+                            event_status="ocr_contact_recovery",
+                        ),
                     )
                     save_ocr_page(
                         str(source.id),
@@ -512,12 +578,13 @@ def _run_file_pipeline(
                         text,
                         db_session,
                         invalidate_formatted_output=resume,
+                        ocr_started_at=ocr_started_at,
                     )
 
             if not resume or document.status == FileStatus.OCR_STARTED.value:
                 progress(
                     FilePipelineStage.OCR_PROCESSING,
-                    "OCR finished.",
+                    f"OCR text is ready for all {expected_pages:,} pages.",
                     FileStatus.OCR_FINISHED,
                 )
 
@@ -525,12 +592,18 @@ def _run_file_pipeline(
                 nonlocal stage, current_page
                 stage, current_page = FilePipelineStage.TRANSLATION, page
 
-            def formatting_started(page: int) -> None:
+            def formatting_progress(
+                formatting_stage: FilePipelineStage,
+                page: int,
+                message: str,
+                event_status: str,
+            ) -> None:
                 progress(
-                    FilePipelineStage.TRANSLATION,
-                    f"Formatting or translating page {page}...",
+                    formatting_stage,
+                    f"Page {page} of {expected_pages} · {message}",
                     FileStatus.TRANSLATION_AND_FORMATTING_STARTED,
                     page,
+                    event_status=event_status,
                 )
 
             format_all_markdown(
@@ -539,12 +612,13 @@ def _run_file_pipeline(
                 db_session,
                 resume=resume,
                 on_page=formatting_page,
-                on_work=formatting_started,
+                total_pages=expected_pages,
+                on_progress=formatting_progress,
             )
             if document.status == FileStatus.TRANSLATION_AND_FORMATTING_STARTED.value:
                 progress(
                     FilePipelineStage.TRANSLATION,
-                    "Translation and formatting finished.",
+                    f"Markdown and translations are ready for all {expected_pages:,} pages.",
                     FileStatus.TRANSLATION_AND_FORMATTING_FINISHED,
                 )
             progress(

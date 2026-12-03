@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import uuid
 from pathlib import Path
+from time import perf_counter
 
 import fitz
 from fastapi import UploadFile
@@ -19,6 +20,7 @@ from app.core.redis_client import redis_client
 from app.models.document import Document
 from app.models.document_event import DocumentEventModel
 from app.services.ocr.utils import build_libreoffice_command
+from app.services.storage.events import elapsed_label, notify_document_events
 from app.services.storage.file_metadata import (
     converted_document_key,
     original_document_key,
@@ -136,7 +138,8 @@ async def process_document_upload(
                 status="file_uploaded",
                 stage=FilePipelineStage.UPLOAD.value,
                 step=FilePipelineStage.UPLOAD.step,
-                message="File received by the upload endpoint",
+                message=f"File received · {file_size:,} bytes",
+                total_pages=page_count,
                 created_at=upload_received_at,
             ),
             DocumentEventModel(
@@ -145,7 +148,8 @@ async def process_document_upload(
                 status="stored_in_object_storage",
                 stage=FilePipelineStage.OBJECT_STORAGE.value,
                 step=FilePipelineStage.OBJECT_STORAGE.step,
-                message="Original file persisted in Garage",
+                message="Original file saved. Waiting for a worker.",
+                total_pages=page_count,
             ),
         ]
     )
@@ -157,6 +161,7 @@ async def process_document_upload(
         await asyncio.to_thread(delete_object, object_key)
         raise
 
+    await asyncio.to_thread(notify_document_events, document_id)
     from workers.tasks.file_pipeline import (
         process_file_upload as dispatch_pipeline_task,
     )
@@ -169,6 +174,7 @@ async def process_document_upload(
 
 
 async def convert_to_pdf(document_id: str, db_session: AsyncSession) -> Document:
+    started_at = perf_counter()
     result = await db_session.execute(
         select(Document).where(Document.id == document_id)
     )
@@ -261,7 +267,11 @@ async def convert_to_pdf(document_id: str, db_session: AsyncSession) -> Document
             status="file_conversion_finished",
             stage=FilePipelineStage.PDF_CONVERSION.value,
             step=FilePipelineStage.PDF_CONVERSION.step,
-            message=f"Converted PDF persisted in Garage as {object_key}",
+            message=(
+                f"PDF converted and saved · {converted_pages:,} pages "
+                f"in {elapsed_label(perf_counter() - started_at)}"
+            ),
+            total_pages=converted_pages,
         )
     )
     try:
@@ -271,4 +281,5 @@ async def convert_to_pdf(document_id: str, db_session: AsyncSession) -> Document
         await db_session.rollback()
         await asyncio.to_thread(delete_object, object_key)
         raise
+    await asyncio.to_thread(notify_document_events, document.id)
     return converted

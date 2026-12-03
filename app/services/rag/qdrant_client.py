@@ -317,6 +317,7 @@ def search_embeddings(
     query_text: str | None = None,
     collection_name: str = COLLECTION_NAME,
     hybrid: bool = False,
+    timeout: int = 5,
 ) -> list[dict]:
     """Search one workspace using dense retrieval or dense plus BM25 RRF."""
     if not vector:
@@ -352,6 +353,7 @@ def search_embeddings(
                 query_filter=workspace_filter,
                 limit=limit,
                 with_payload=True,
+                timeout=timeout,
             )
         else:
             response = client.query_points(
@@ -360,6 +362,7 @@ def search_embeddings(
                 query_filter=workspace_filter,
                 limit=limit,
                 with_payload=True,
+                timeout=timeout,
             )
     except Exception as exc:
         logger.error("Failed to search collection '%s': %s", collection_name, exc)
@@ -373,3 +376,90 @@ def search_embeddings(
         }
         for point in response.points
     ]
+
+
+def document_page_payloads(
+    workspace_id: str, document_id: str, collection_name: str
+) -> list[dict]:
+    """Read one indexed payload per page from a single matched document."""
+    client = get_qdrant_client()
+    try:
+        points, _ = client.scroll(
+            collection_name=collection_name,
+            scroll_filter=models.Filter(
+                must=[
+                    models.FieldCondition(key=key, match=models.MatchValue(value=value))
+                    for key, value in (
+                        ("workspace_id", workspace_id),
+                        ("document_id", document_id),
+                        ("chunk_index", 0),
+                    )
+                ]
+            ),
+            limit=32,
+            with_payload=[
+                "workspace_id",
+                "document_id",
+                "page_number",
+                "text",
+                "raw_ocr",
+            ],
+            with_vectors=False,
+            timeout=3,
+        )
+        return [point.payload for point in points if point.payload]
+    finally:
+        client.close()
+
+
+def document_page_chunks(
+    workspace_id: str,
+    document_id: str,
+    page_number: int,
+    collection_name: str,
+) -> list[dict]:
+    """Read every English answer chunk for one page in the matched document."""
+    client = get_qdrant_client()
+    try:
+        offset = None
+        chunks: list[dict] = []
+        while True:
+            points, offset = client.scroll(
+                collection_name=collection_name,
+                scroll_filter=models.Filter(
+                    must=[
+                        models.FieldCondition(
+                            key=key,
+                            match=models.MatchValue(value=value),
+                        )
+                        for key, value in (
+                            ("workspace_id", workspace_id),
+                            ("document_id", document_id),
+                            ("page_number", page_number),
+                            ("language", "en"),
+                        )
+                    ]
+                ),
+                offset=offset,
+                limit=128,
+                with_payload=[
+                    "workspace_id",
+                    "document_id",
+                    "page_number",
+                    "chunk_index",
+                    "language",
+                    "document_title",
+                    "text",
+                ],
+                with_vectors=False,
+                timeout=4,
+            )
+            chunks.extend(point.payload for point in points if point.payload)
+            if offset is None:
+                break
+        return sorted(
+            chunks,
+            key=lambda payload: int(payload.get("chunk_index") or 0),
+        )
+    finally:
+        client.close()

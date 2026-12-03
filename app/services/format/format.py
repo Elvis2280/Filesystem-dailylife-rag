@@ -1,6 +1,7 @@
 import logging
 from collections.abc import Callable
 from pathlib import PurePosixPath
+from time import perf_counter
 from uuid import UUID
 
 from lingua import Language, LanguageDetectorBuilder
@@ -15,6 +16,12 @@ from app.models.translation import TranslationModel
 from app.services.ai.model_preferences import ModelRole, get_model_names_sync
 from app.services.format.format_llm import format_markdown
 from app.services.language.translation import translate_content
+from app.services.storage.events import (
+    DocumentCancellationRequested,
+    commit_document_events,
+    elapsed_label,
+    require_active_document,
+)
 from app.services.storage.file_metadata import (
     markdown_object_key,
     translation_object_key,
@@ -84,6 +91,8 @@ def format_all_markdown(
     resume: bool = False,
     on_page: Callable[[int], None] | None = None,
     on_work: Callable[[int], None] | None = None,
+    total_pages: int | None = None,
+    on_progress: Callable[[FilePipelineStage, int, str, str], None] | None = None,
 ) -> None:
     splits = _splits_for_document(document_id, db_session)
     if not splits:
@@ -91,10 +100,17 @@ def format_all_markdown(
     model_names = get_model_names_sync()
     formatting_model = model_names[ModelRole.FORMATTING]
     translation_model = model_names[ModelRole.TRANSLATION]
+    root_id = UUID(document_id)
 
     for split in splits:
+        page = split.page_number
+
+        def report(stage: FilePipelineStage, message: str, event_status: str) -> None:
+            if on_progress is not None:
+                on_progress(stage, page, message, event_status)
+
         if on_page is not None:
-            on_page(split.page_number)
+            on_page(page)
         if not split.ocr_storage_key:
             raise ValueError(f"Missing OCR output for split {split.id}")
 
@@ -121,15 +137,38 @@ def format_all_markdown(
         ]
         if not needs_markdown and not pending_languages:
             if split.status != "completed":
+                require_active_document(db_session, root_id)
                 split.status = "completed"
                 split.last_error = None
                 db_session.commit()
+            report(
+                FilePipelineStage.TRANSLATION,
+                "Reusing saved Markdown and both language versions",
+                "formatted_page_reused",
+            )
             continue
         if on_work is not None:
             on_work(split.page_number)
         page_text = get_text(split.ocr_storage_key)
+        page_label = f"Page {page} of {total_pages}" if total_pages else f"Page {page}"
 
+        if pending_languages:
+            report(
+                FilePipelineStage.LANGUAGE_DETECTION,
+                "Checking which language versions need translation",
+                "language_check_started",
+            )
+        needs_translation = {
+            language: _should_translate(page_text, language)
+            for language in pending_languages
+        }
         if needs_markdown:
+            report(
+                FilePipelineStage.CREATING_MARKDOWN_FILES,
+                "Formatting the original text as Markdown",
+                "markdown_started",
+            )
+            started_at = perf_counter()
             original_markdown = format_markdown(page_text, model_name=formatting_model)
             original_key = markdown_object_key(
                 workspace_id, document_id, split.page_number
@@ -137,6 +176,7 @@ def format_all_markdown(
             split.markdown_size = put_text(
                 original_markdown, original_key, "text/markdown"
             )
+            require_active_document(db_session, root_id)
             split.markdown_storage_key = original_key
             db_session.add(
                 DocumentEventModel(
@@ -146,17 +186,36 @@ def format_all_markdown(
                     status="markdown_created",
                     stage=FilePipelineStage.CREATING_MARKDOWN_FILES.value,
                     step=FilePipelineStage.CREATING_MARKDOWN_FILES.step,
-                    message=f"Original Markdown for page {split.page_number} persisted in Garage",
+                    message=(
+                        f"{page_label} · Original Markdown saved "
+                        f"in {elapsed_label(perf_counter() - started_at)}"
+                    ),
                     page_number=split.page_number,
+                    total_pages=total_pages,
                 )
             )
-            db_session.commit()
+            commit_document_events(db_session, root_id)
+        elif resume:
+            report(
+                FilePipelineStage.CREATING_MARKDOWN_FILES,
+                "Reusing saved original Markdown",
+                "markdown_reused",
+            )
 
         for language in pending_languages:
+            language_label = _language_label(language.value)
+            report(
+                FilePipelineStage.TRANSLATION,
+                f"Translating text to {language_label}"
+                if needs_translation[language]
+                else f"Formatting existing {language_label} text",
+                "translation_started",
+            )
+            started_at = perf_counter()
             try:
                 translated_text = (
                     translate_content(page_text, language, model_name=translation_model)
-                    if _should_translate(page_text, language)
+                    if needs_translation[language]
                     else page_text
                 )
                 translated_markdown = format_markdown(
@@ -175,7 +234,11 @@ def format_all_markdown(
                     language.value,
                     document_id,
                     db_session,
+                    total_pages=total_pages,
+                    started_at=started_at,
                 )
+            except DocumentCancellationRequested:
+                raise
             except Exception as exc:
                 split.status = "failed"
                 split.last_error = str(exc)
@@ -190,9 +253,23 @@ def format_all_markdown(
                     f"Failed to translate page {split.page_number} to {language.value}"
                 ) from exc
 
+        if completed_languages:
+            report(
+                FilePipelineStage.TRANSLATION,
+                "Reusing saved output for "
+                + " and ".join(
+                    _language_label(lang) for lang in sorted(completed_languages)
+                ),
+                "translation_reused",
+            )
+        require_active_document(db_session, root_id)
         split.status = "completed"
         split.last_error = None
         db_session.commit()
+
+
+def _language_label(language: str) -> str:
+    return {"EN": "English", "JP": "Japanese"}.get(language, language)
 
 
 def _save_translation(
@@ -202,6 +279,9 @@ def _save_translation(
     language: str,
     root_document_id: str,
     db_session: Session,
+    *,
+    total_pages: int | None = None,
+    started_at: float | None = None,
 ) -> TranslationModel:
     translation = db_session.execute(
         select(TranslationModel).where(
@@ -210,6 +290,8 @@ def _save_translation(
         )
     ).scalar_one_or_none()
     size = put_text(content, object_key, "text/markdown")
+    root_id = UUID(root_document_id)
+    require_active_document(db_session, root_id)
     if translation is None:
         translation = TranslationModel(
             workspace_id=split.workspace_id,
@@ -229,9 +311,19 @@ def _save_translation(
     translation.attempt_count = (translation.attempt_count or 0) + 1
     db_session.add(translation)
     db_session.flush()
+    page_label = (
+        f"Page {split.page_number} of {total_pages}"
+        if total_pages
+        else f"Page {split.page_number}"
+    )
+    elapsed = (
+        f" in {elapsed_label(perf_counter() - started_at)}"
+        if started_at is not None
+        else ""
+    )
     db_session.add(
         DocumentEventModel(
-            document_id=UUID(root_document_id),
+            document_id=root_id,
             workspace_id=split.workspace_id,
             document_split_id=split.id,
             translation_id=translation.id,
@@ -239,12 +331,12 @@ def _save_translation(
             stage=FilePipelineStage.TRANSLATION.value,
             step=FilePipelineStage.TRANSLATION.step,
             message=(
-                f"{language} translation for page {split.page_number} "
-                "persisted in Garage"
+                f"{page_label} · {_language_label(language)} output saved{elapsed}"
             ),
             page_number=split.page_number,
+            total_pages=total_pages,
         )
     )
-    db_session.commit()
+    commit_document_events(db_session, root_id)
     db_session.refresh(translation)
     return translation

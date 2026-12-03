@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import shutil
 import tempfile
@@ -7,7 +6,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import timezone
 from email.utils import format_datetime
 from pathlib import Path, PurePath
 from urllib.parse import quote
@@ -68,6 +67,7 @@ from app.services.storage.document_preview import (
     PdfPreviewNotFound,
     resolve_pdf_document,
 )
+from app.services.storage.events import notify_document_events
 from app.services.storage.file_metadata import (
     original_document_key,
     sha256_file,
@@ -626,6 +626,7 @@ async def replace_document(
             detail="Replacement upload or queue failed; retry the request",
         ) from exc
 
+    await asyncio.to_thread(notify_document_events, document.id)
     redis_client.setex(f"document_task:{document.id}", 1800, str(task_id))
     await db.refresh(document)
     return DocumentUploadResponse(
@@ -954,29 +955,7 @@ async def cancel_document_upload(
             status_code=503, detail="Could not queue document cancellation"
         ) from exc
 
-    try:
-        redis_async = await get_async_redis_client()
-        await redis_async.publish(
-            f"document_updates:{doc_id}",
-            json.dumps(
-                {
-                    "status": FileStatus.CANCELLING.value,
-                    "stage": latest_event.stage if latest_event else None,
-                    "step": latest_event.step if latest_event else None,
-                    "stepTotal": FilePipelineStage.PENDING.step_total,
-                    "message": message,
-                    "document_id": str(doc_id),
-                    "original_filename": document.original_filename,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-            ),
-        )
-    except Exception:
-        logger.warning(
-            "Could not publish cancellation status for document %s",
-            doc_id,
-            exc_info=True,
-        )
+    await asyncio.to_thread(notify_document_events, doc_id)
 
     return DocumentCancelResponse(
         document_id=str(doc_id),
@@ -1123,6 +1102,7 @@ async def retry_document(
             status_code=503, detail="Could not queue document retry"
         ) from exc
 
+    await asyncio.to_thread(notify_document_events, doc_id)
     return DocumentRetryResponse(document_id=str(doc_id), task_id=str(task_id))
 
 
@@ -1194,14 +1174,24 @@ async def get_document_status(
     if effective_status == FileStatus.CANCELLING.value:
         task_state = "PROGRESS"
         error = document.last_error
-        message = document.last_error or "Cancellation cleanup is in progress"
+        message = document.last_error or (
+            latest.message
+            if latest
+            and latest.status == FileStatus.CANCELLING.value
+            and latest.message
+            else "Cancellation cleanup is in progress"
+        )
     elif effective_status == FileStatus.FAILED.value:
         task_state = "FAILURE"
         error = document_failure_message(document, latest, worker_stopped)
         message = error
     elif effective_status == FileStatus.COMPLETED.value:
         task_state = "SUCCESS"
-        message = "Document processing and indexing completed"
+        message = (
+            latest.message
+            if latest and latest.status == FileStatus.COMPLETED.value and latest.message
+            else "Document processing and indexing completed"
+        )
     elif effective_status in (
         FileStatus.FILE_UPLOADED.value,
         FileStatus.RETRY_QUEUED.value,

@@ -7,7 +7,9 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from collections.abc import Callable
 from pathlib import Path
+from time import perf_counter
 
 import fitz
 from PIL import Image
@@ -21,6 +23,12 @@ from app.models.document_event import DocumentEventModel
 from app.models.document_split import DocumentSplitModel
 from app.models.translation import TranslationModel
 from app.services.ocr.utils import build_libreoffice_command
+from app.services.storage.events import (
+    DocumentCancellationRequested,
+    commit_document_events,
+    elapsed_label,
+    require_active_document,
+)
 from app.services.storage.file_metadata import (
     converted_document_key,
     ocr_object_key,
@@ -90,6 +98,7 @@ def _count_pdf_pages(path: Path) -> int:
 
 
 def convert_to_pdf(document_id: str, db_session: Session) -> Document:
+    started_at = perf_counter()
     document = db_session.execute(
         select(Document).where(Document.id == uuid.UUID(document_id))
     ).scalar_one_or_none()
@@ -173,11 +182,16 @@ def convert_to_pdf(document_id: str, db_session: Session) -> Document:
             status="file_conversion_finished",
             stage=FilePipelineStage.PDF_CONVERSION.value,
             step=FilePipelineStage.PDF_CONVERSION.step,
-            message=f"Converted PDF persisted in Garage as {object_key}",
+            message=(
+                f"PDF converted and saved · {converted_pages:,} pages "
+                f"in {elapsed_label(perf_counter() - started_at)}"
+            ),
+            total_pages=converted_pages,
         )
     )
     try:
-        db_session.commit()
+        require_active_document(db_session, document.id)
+        commit_document_events(db_session, document.id)
         db_session.refresh(converted)
     except Exception:
         db_session.rollback()
@@ -187,7 +201,10 @@ def convert_to_pdf(document_id: str, db_session: Session) -> Document:
 
 
 def convert_to_images(
-    document_id: str, db_session: Session
+    document_id: str,
+    db_session: Session,
+    *,
+    on_render: Callable[[int, int], None] | None = None,
 ) -> list[DocumentSplitModel]:
     source = _find_processing_document(document_id, db_session)
     if not _is_pdf(source.mime_type):
@@ -215,6 +232,9 @@ def convert_to_images(
                     splits.append(existing)
                     continue
 
+                if on_render is not None:
+                    on_render(page_number, pdf_doc.page_count)
+                started_at = perf_counter()
                 object_key = split_object_key(
                     source.workspace_id,
                     root_document_id,
@@ -223,11 +243,12 @@ def convert_to_images(
                 )
                 image_path = Path(temp_dir) / f"page-{page_number:04d}.png"
                 pixmap = pdf_doc[page_index].get_pixmap(dpi=200)
-                image = Image.frombytes(
+                with Image.frombytes(
                     "RGB", (pixmap.width, pixmap.height), pixmap.samples
-                )
-                image.save(image_path, format="PNG")
+                ) as image:
+                    image.save(image_path, format="PNG")
                 put_file(image_path, object_key, "image/png")
+                require_active_document(db_session, root_document_id)
                 split = existing or DocumentSplitModel(
                     id=uuid.uuid4(),
                     workspace_id=source.workspace_id,
@@ -255,15 +276,22 @@ def convert_to_images(
                         status="image_ready",
                         stage=FilePipelineStage.IMAGE_CONVERSION.value,
                         step=FilePipelineStage.IMAGE_CONVERSION.step,
-                        message=f"Page {page_number} split persisted in Garage",
+                        message=(
+                            f"Page {page_number} of {pdf_doc.page_count} · "
+                            f"Rendered {pixmap.width}×{pixmap.height} image "
+                            f"in {elapsed_label(perf_counter() - started_at)}"
+                        ),
                         page_number=page_number,
                         total_pages=pdf_doc.page_count,
                     )
                 )
                 splits.append(split)
-            db_session.commit()
+                commit_document_events(db_session, root_document_id)
             for split in splits:
                 db_session.refresh(split)
+        except DocumentCancellationRequested:
+            db_session.rollback()
+            raise
         except Exception as exc:
             db_session.rollback()
             raise RuntimeError(
@@ -294,22 +322,24 @@ def _ensure_image_split(document: Document, db_session: Session) -> DocumentSpli
         status="image_ready",
         attempt_count=1,
     )
+    root_document_id = _root_document_id(document)
+    require_active_document(db_session, root_document_id)
     db_session.add(split)
     db_session.flush()
     db_session.add(
         DocumentEventModel(
-            document_id=_root_document_id(document),
+            document_id=root_document_id,
             workspace_id=document.workspace_id,
             document_split_id=split.id,
             status="image_ready",
             stage=FilePipelineStage.IMAGE_CONVERSION.value,
             step=FilePipelineStage.IMAGE_CONVERSION.step,
-            message="Original image registered as page 1 split",
+            message="Page 1 of 1 · Original image is ready for OCR",
             page_number=1,
             total_pages=1,
         )
     )
-    db_session.commit()
+    commit_document_events(db_session, root_document_id)
     db_session.refresh(split)
     return split
 
@@ -375,6 +405,7 @@ def save_ocr_page(
     db_session: Session,
     *,
     invalidate_formatted_output: bool = False,
+    ocr_started_at: float | None = None,
 ) -> DocumentSplitModel:
     split = db_session.execute(
         select(DocumentSplitModel).where(
@@ -397,6 +428,7 @@ def save_ocr_page(
         page_number,
     )
     if invalidate_formatted_output:
+        require_active_document(db_session, root_document_id)
         split.ocr_storage_key = None
         split.ocr_size = None
         split.markdown_storage_key = None
@@ -408,11 +440,17 @@ def save_ocr_page(
         )
         db_session.commit()
     size = put_text(text, object_key)
+    require_active_document(db_session, root_document_id)
     split.ocr_storage_key = object_key
     split.ocr_size = size
     split.status = "ocr_completed"
     split.attempt_count = (split.attempt_count or 0) + 1
     split.last_error = None
+    page_label = (
+        f"Page {page_number} of {source.page_count}"
+        if source.page_count
+        else f"Page {page_number}"
+    )
     db_session.add(
         DocumentEventModel(
             document_id=root_document_id,
@@ -421,12 +459,20 @@ def save_ocr_page(
             status="ocr_completed",
             stage=FilePipelineStage.OCR_PROCESSING.value,
             step=FilePipelineStage.OCR_PROCESSING.step,
-            message=f"OCR text for page {page_number} persisted in Garage",
+            message=(
+                f"{page_label} · OCR saved · "
+                f"{len(text):,} characters"
+                + (
+                    f" in {elapsed_label(perf_counter() - ocr_started_at)}"
+                    if ocr_started_at is not None
+                    else ""
+                )
+            ),
             page_number=page_number,
             total_pages=source.page_count,
         )
     )
-    db_session.commit()
+    commit_document_events(db_session, root_document_id)
     db_session.refresh(split)
     return split
 
