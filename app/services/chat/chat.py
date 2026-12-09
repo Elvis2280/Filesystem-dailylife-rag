@@ -5,6 +5,7 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID, uuid4
 
 from app.core.config import settings
 from app.services.chat.agent import (
@@ -476,14 +477,35 @@ async def answer_chat(
     context_limit: int = 12,
     *,
     deadline: float | None = None,
+    job_id: UUID | None = None,
 ) -> ChatAnswer:
     """Retrieve workspace matches and generate a grounded chat answer."""
     normalized_message = message.strip()
     if len(normalized_message) < 6:
         raise InvalidChatMessageError("Message must be at least 6 characters long")
 
+    chat_trace_id = str(job_id or uuid4())
+    use_coverage = settings.CHAT_COVERAGE_ENABLED
+    logger.info(
+        "Chat retrieval path trace=%s path=%s",
+        chat_trace_id,
+        "coverage" if use_coverage else "legacy",
+    )
+    if use_coverage:
+        from app.services.chat.coverage import answer_with_coverage
+
+        response, matches = await answer_with_coverage(
+            normalized_message,
+            workspace_id,
+            top_k=candidate_limit,
+            deadline=deadline,
+            trace_id=chat_trace_id,
+        )
+        return ChatAnswer(response=response, matches=matches)
+
     loop = asyncio.get_running_loop()
     retrieval_started = loop.time()
+    trace_id = chat_trace_id if settings.CHAT_RETRIEVAL_DEBUG else None
     plan: SearchPlan | None = None
     try:
         plan_timeout = _stage_timeout(SEARCH_PLAN_TIMEOUT_SECONDS, 0.2, deadline)
@@ -526,6 +548,17 @@ async def answer_chat(
     full_section_requested = any(
         item.include_full_section and item.purpose != "context" for item in query_specs
     ) or _question_requests_full_section(normalized_message)
+    if trace_id is not None:
+        logger.info(
+            "Chat retrieval plan trace=%s workspace=%s original_only=%s "
+            "planner_fallback=%s full_section=%s queries=%r",
+            trace_id,
+            workspace_id,
+            len(query_specs) == 1,
+            plan is None,
+            full_section_requested,
+            query_specs,
+        )
 
     query_results: list[QuerySearchResults] | None = None
     retrieval_deadline = loop.time() + _stage_timeout(
@@ -534,7 +567,7 @@ async def answer_chat(
     try:
         async with asyncio.timeout_at(retrieval_deadline):
             query_results = await search_data_many(
-                query_specs, workspace_id, top_k=candidate_limit
+                query_specs, workspace_id, top_k=candidate_limit, trace_id=trace_id
             )
     except (RuntimeError, TimeoutError) as exc:
         logger.warning(
@@ -545,12 +578,21 @@ async def answer_chat(
             type(exc).__name__,
         )
         for attempt in range(1, RETRIEVAL_ATTEMPTS + 1):
+            if trace_id is not None:
+                logger.info(
+                    "Chat retrieval original-query fallback trace=%s attempt=%d",
+                    trace_id,
+                    attempt,
+                )
             try:
                 async with asyncio.timeout(
                     _stage_timeout(FALLBACK_SEARCH_MAX_SECONDS, 0.1, deadline)
                 ):
                     original_matches = await search_data(
-                        normalized_message, workspace_id, candidate_limit
+                        normalized_message,
+                        workspace_id,
+                        candidate_limit,
+                        trace_id=trace_id,
                     )
                 query_results = [
                     QuerySearchResults(
@@ -561,7 +603,15 @@ async def answer_chat(
                     )
                 ]
                 break
-            except (RuntimeError, TimeoutError):
+            except (RuntimeError, TimeoutError) as fallback_error:
+                if trace_id is not None:
+                    logger.info(
+                        "Chat retrieval original-query fallback failed trace=%s "
+                        "attempt=%d error=%s",
+                        trace_id,
+                        attempt,
+                        type(fallback_error).__name__,
+                    )
                 if attempt >= RETRIEVAL_ATTEMPTS:
                     raise
                 await asyncio.sleep(RETRY_DELAY_SECONDS)
@@ -653,6 +703,29 @@ async def answer_chat(
             *context_matches[fact_count:],
         ],
     )
+    if trace_id is not None:
+        logger.info(
+            "Chat retrieval answer context trace=%s preferred_document=%r "
+            "section_clipped=%s sources=%r",
+            trace_id,
+            preferred_document,
+            context_clipped,
+            [
+                (
+                    match["source_id"],
+                    payload.get("document_id"),
+                    payload.get("page_number"),
+                    payload.get("chunk_index"),
+                    "contact"
+                    if payload.get("contact_evidence")
+                    else "full_section"
+                    if payload.get("section_expanded")
+                    else "search",
+                )
+                for match in context_matches
+                for payload in [match["payload"]]
+            ],
+        )
     if not references:
         raise InvalidChatContextError(
             "The matching results do not contain searchable text that fits the answer context"

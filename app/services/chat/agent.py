@@ -29,6 +29,13 @@ RETRY_DELAY_SECONDS = 1
 SOURCE_CITATION = re.compile(r"\[(S\d+(?:\s*,\s*S\d+)*)\]")
 SOURCE_ID = re.compile(r"\bS\d+\b")
 SOURCE_FOOTER = re.compile(r"(?im)^[ \t]*SOURCE_IDS[ \t]*:[ \t]*([^\r\n]*)[ \t]*$")
+NO_EVIDENCE_LINE = re.compile(
+    r"(?im)^([ \t]*(?:\d+[.)]|[-*+])[ \t]*)"
+    r"(?:\*\*|__|\x60)?NO_EVIDENCE(?:\*\*|__|\x60)?[.!]?[ \t]*$"
+)
+NO_EVIDENCE_MESSAGE = (
+    "The available information is insufficient to answer this question."
+)
 
 
 class EmptyAgentResponseError(RuntimeError):
@@ -97,15 +104,24 @@ def _parse_grounded_answer(
     source_ids = list(dict.fromkeys([*footer_ids, *inline_ids]))
     if answer == "NO_EVIDENCE" and not source_ids:
         return GroundedAnswer(
-            answer="The available information is insufficient to answer this question.",
+            answer=NO_EVIDENCE_MESSAGE,
             source_ids=[],
         )
-    if not source_ids or not allowed_source_ids.issuperset(source_ids):
+    answer = SOURCE_CITATION.sub("", answer)
+    nonempty_lines = [line for line in answer.splitlines() if line.strip()]
+    markers_only = bool(nonempty_lines) and all(
+        NO_EVIDENCE_LINE.fullmatch(line) for line in nonempty_lines
+    )
+    if (not source_ids and not markers_only) or not allowed_source_ids.issuperset(
+        source_ids
+    ):
         raise EmptyAgentResponseError(
             "The chat agent returned missing or invalid citations"
         )
 
-    answer = SOURCE_CITATION.sub("", answer)
+    answer = NO_EVIDENCE_LINE.sub(
+        lambda match: f"{match[1].rstrip()} {NO_EVIDENCE_MESSAGE}", answer
+    )
     answer = re.sub(r"[ \t]+([,.;:!?])", r"\1", answer)
     answer = re.sub(r"(?m)^[ \t]+", "", answer)
     answer = re.sub(r"\n{3,}", "\n\n", answer).strip()
@@ -187,6 +203,8 @@ async def generate_answer(
     *,
     coverage: str = "",
     timeout_seconds: float = GENERATION_TIMEOUT_SECONDS,
+    trace_id: str | None = None,
+    attempts: int = GENERATION_ATTEMPTS,
 ) -> GroundedAnswer:
     """Use all selected evidence to write a single cited Markdown answer."""
     blocks: list[str] = []
@@ -218,7 +236,7 @@ async def generate_answer(
     try:
         async with asyncio.timeout(timeout_seconds):
             model_name = await get_model_name_async(ModelRole.ANSWER)
-            for attempt in range(1, GENERATION_ATTEMPTS + 1):
+            for attempt in range(1, attempts + 1):
                 logger.info(
                     "Generating chat answer model=%s attempt=%d references=%d "
                     "source_bytes=%d num_predict=%d",
@@ -235,6 +253,8 @@ async def generate_answer(
                         num_ctx=ANSWER_CONTEXT_LIMIT,
                         num_predict=output_budget,
                         require_complete=True,
+                        trace_id=trace_id,
+                        stage="final_answer" if trace_id else None,
                     )
                     answer = _parse_grounded_answer(raw_answer, allowed_source_ids)
                 except (
@@ -242,7 +262,7 @@ async def generate_answer(
                     OllamaOutputLimitError,
                     OllamaTransientError,
                 ) as exc:
-                    if attempt == GENERATION_ATTEMPTS:
+                    if attempt == attempts:
                         raise
                     if isinstance(exc, OllamaOutputLimitError):
                         if output_budget == output_capacity:

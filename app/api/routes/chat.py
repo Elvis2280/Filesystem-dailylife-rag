@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, status
 from fastapi.responses import Response, StreamingResponse
 from pydantic import UUID4, BaseModel, Field, field_validator
 from redis.exceptions import RedisError
-from sqlalchemy import case, or_, select
+from sqlalchemy import or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -76,35 +76,39 @@ class ChatJobResponse(BaseModel):
     error: ChatJobError | None = None
 
 
-async def _resolve_markdown_ids(
-    payload: dict[str, Any],
-    workspace_id: UUID,
-    db: AsyncSession,
-) -> tuple[UUID, UUID]:
-    """Find both completed translations for the matched document page."""
-    try:
-        match_workspace_id = UUID(str(payload["workspace_id"]))
-        document_id = UUID(str(payload["document_id"]))
-        page_number = payload["page_number"]
-    except (KeyError, TypeError, ValueError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="The top matching result has invalid page metadata",
-        ) from exc
+async def _resolve_chat_sources(
+    matches: list[dict[str, Any]], workspace_id: UUID, db: AsyncSession
+) -> list[ChatSource]:
+    """Resolve both completed translations for every cited page in one query."""
+    pages: dict[tuple[UUID, int], None] = {}
+    for match in matches:
+        payload = match.get("payload") or {}
+        try:
+            match_workspace_id = UUID(str(payload["workspace_id"]))
+            document_id = UUID(str(payload["document_id"]))
+            page_number = payload["page_number"]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=502, detail="A cited result has invalid page metadata"
+            ) from exc
+        if (
+            match_workspace_id != workspace_id
+            or type(page_number) is not int
+            or page_number < 1
+        ):
+            raise HTTPException(
+                status_code=502, detail="A cited result has invalid page metadata"
+            )
+        pages[document_id, page_number] = None
+    if not pages:
+        return []
 
-    if (
-        match_workspace_id != workspace_id
-        or not isinstance(page_number, int)
-        or isinstance(page_number, bool)
-        or page_number < 1
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="The top matching result has invalid page metadata",
-        )
-
+    pairs = list(pages)
     result = await db.execute(
         select(
+            Document.id,
+            Document.parent_document_id,
+            DocumentSplitModel.page_number,
             DocumentSplitModel.id,
             TranslationModel.language,
             TranslationModel.id,
@@ -116,36 +120,51 @@ async def _resolve_markdown_ids(
         )
         .join(Document, DocumentSplitModel.document_id == Document.id)
         .where(
-            TranslationModel.workspace_id == match_workspace_id,
+            TranslationModel.workspace_id == workspace_id,
             TranslationModel.language.in_(("EN", "JP")),
             TranslationModel.status == "completed",
-            DocumentSplitModel.workspace_id == match_workspace_id,
-            DocumentSplitModel.page_number == page_number,
+            DocumentSplitModel.workspace_id == workspace_id,
             or_(
-                Document.id == document_id,
-                Document.parent_document_id == document_id,
+                tuple_(Document.id, DocumentSplitModel.page_number).in_(pairs),
+                tuple_(Document.parent_document_id, DocumentSplitModel.page_number).in_(
+                    pairs
+                ),
             ),
         )
-        .order_by(
-            case((DocumentSplitModel.document_id == document_id, 0), else_=1),
-            DocumentSplitModel.id,
-        )
     )
+    translations: dict[tuple[UUID, int], dict[tuple[bool, UUID], dict[str, UUID]]] = {
+        page: {} for page in pages
+    }
+    for document_id, parent_id, page, split_id, language, translation_id in result:
+        for matched_id in (document_id, parent_id):
+            if matched_id is None or (matched_id, page) not in pages:
+                continue
+            candidates = translations[matched_id, page]
+            candidates.setdefault((document_id != matched_id, split_id), {})[
+                language.upper()
+            ] = translation_id
 
-    translations_by_split: dict[UUID, dict[str, UUID]] = {}
-    for split_id, language, translation_id in result.all():
-        translations_by_split.setdefault(split_id, {})[language.upper()] = (
-            translation_id
-        )
-
-    for translations in translations_by_split.values():
-        if "EN" in translations and "JP" in translations:
-            return translations["EN"], translations["JP"]
-
-    raise HTTPException(
-        status_code=status.HTTP_502_BAD_GATEWAY,
-        detail="Markdown translations were not found for the top matching page",
-    )
+    sources = []
+    for document_id, page in pages:
+        candidates = translations[document_id, page]
+        for split in sorted(candidates):
+            pair = candidates[split]
+            if "EN" in pair and "JP" in pair:
+                sources.append(
+                    ChatSource(
+                        document_id=document_id,
+                        page_number=page,
+                        english_markdown_id=pair["EN"],
+                        japanese_markdown_id=pair["JP"],
+                    )
+                )
+                break
+        else:
+            raise HTTPException(
+                status_code=502,
+                detail="Markdown translations were not found for the top matching page",
+            )
+    return sources
 
 
 async def _require_workspace(request: ChatRequest, db: AsyncSession) -> None:
@@ -166,12 +185,14 @@ async def _create_chat_response(
     request: ChatRequest,
     db: AsyncSession,
     deadline: float,
+    *,
+    job_id: UUID | None = None,
 ) -> ChatResponse:
     """Generate a grounded answer and resolve its page citations."""
     workspace_id = str(request.workspace_id)
     try:
         chat_answer = await answer_chat(
-            request.message, workspace_id, deadline=deadline
+            request.message, workspace_id, deadline=deadline, job_id=job_id
         )
     except InvalidChatMessageError as e:
         raise HTTPException(
@@ -209,43 +230,14 @@ async def _create_chat_response(
             detail=str(e),
         ) from e
 
-    sources: list[ChatSource] = []
-    seen_pages: set[tuple[str, int]] = set()
-    for match in chat_answer.matches:
-        payload = match.get("payload") or {}
-        try:
-            source_document_uuid = UUID(str(payload["document_id"]))
-            source_page_number = payload["page_number"]
-        except (KeyError, TypeError, ValueError):
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="A cited result has invalid page metadata",
-            )
-        if not isinstance(source_page_number, int) or isinstance(
-            source_page_number, bool
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="A cited result has invalid page metadata",
-            )
-        source_document_id = str(source_document_uuid)
-        page_key = (source_document_id, source_page_number)
-        if page_key in seen_pages:
-            continue
-        seen_pages.add(page_key)
-        english_id, japanese_id = await _resolve_markdown_ids(
-            payload,
-            request.workspace_id,
-            db,
-        )
-        sources.append(
-            ChatSource(
-                document_id=source_document_uuid,
-                page_number=source_page_number,
-                english_markdown_id=english_id,
-                japanese_markdown_id=japanese_id,
-            )
-        )
+    started = asyncio.get_running_loop().time()
+    sources = await _resolve_chat_sources(chat_answer.matches, request.workspace_id, db)
+    logger.info(
+        "Chat citations trace=%s pages=%d seconds=%.3f",
+        job_id,
+        len(sources),
+        asyncio.get_running_loop().time() - started,
+    )
 
     primary_source = sources[0] if sources else None
 
@@ -261,10 +253,12 @@ async def _create_chat_response(
     )
 
 
-async def complete_chat(request: ChatRequest, db: AsyncSession) -> ChatResponse:
+async def complete_chat(
+    request: ChatRequest, db: AsyncSession, *, job_id: UUID | None = None
+) -> ChatResponse:
     deadline = asyncio.get_running_loop().time() + settings.CHAT_REQUEST_TIMEOUT_SECONDS
     async with asyncio.timeout_at(deadline):
-        return await _create_chat_response(request, db, deadline)
+        return await _create_chat_response(request, db, deadline, job_id=job_id)
 
 
 async def _submit_job(request: ChatRequest, receipt: UUID) -> UUID:

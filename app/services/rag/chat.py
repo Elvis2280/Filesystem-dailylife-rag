@@ -1,6 +1,9 @@
 import asyncio
 import logging
+from collections.abc import Awaitable
+from concurrent.futures import Executor
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from app.core.config import settings
@@ -14,6 +17,7 @@ logger = logging.getLogger("memory_rag.chat")
 NO_RELATED_DATA_MESSAGE = (
     "No data related found, upload the relevant information and try again"
 )
+RETRIEVAL_PREVIEW_CHARS = 1_000
 
 
 class NoResultsError(Exception):
@@ -33,6 +37,27 @@ class QuerySearchResults:
     query: str
     matches: list[dict[str, Any]]
     include_full_section: bool = False
+
+
+def _log_query_hits(
+    trace_id: str, query_index: int, matches: list[dict[str, Any]]
+) -> None:
+    for rank, match in enumerate(matches, start=1):
+        payload = match.get("payload") or {}
+        chunk_text = str(payload.get("text") or "")
+        logger.info(
+            "Chat retrieval hit trace=%s query_index=%d rank=%d score=%r "
+            "document=%r page=%r chunk=%r preview_truncated=%s preview=%r",
+            trace_id,
+            query_index,
+            rank,
+            match.get("score"),
+            payload.get("document_id"),
+            payload.get("page_number"),
+            payload.get("chunk_index"),
+            len(chunk_text) > RETRIEVAL_PREVIEW_CHARS,
+            chunk_text[:RETRIEVAL_PREVIEW_CHARS],
+        )
 
 
 def _search_collection(hybrid: bool) -> str:
@@ -114,6 +139,8 @@ async def search_data(
     message: str,
     workspace_id: str,
     top_k: int = 20,
+    *,
+    trace_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Search the vector store for data relevant to a chat message.
 
@@ -144,6 +171,7 @@ async def search_data(
         [SearchQuery(purpose="original", query=message)],
         workspace_id,
         top_k=top_k,
+        trace_id=trace_id,
     )
     return query_results[0].matches
 
@@ -152,6 +180,10 @@ async def search_data_many(
     queries: list[SearchQuery],
     workspace_id: str,
     top_k: int = 20,
+    *,
+    trace_id: str | None = None,
+    executor: Executor | None = None,
+    allow_empty: bool = False,
 ) -> list[QuerySearchResults]:
     """Batch query embeddings, then search each phrase independently."""
     if not queries:
@@ -169,26 +201,34 @@ async def search_data_many(
 
     use_hybrid = settings.QDRANT_USE_HYBRID
     collection_name = _search_collection(use_hybrid)
+
+    def search(
+        item: SearchQuery, vector: list[float]
+    ) -> Awaitable[list[dict[str, Any]]]:
+        call = partial(
+            search_embeddings,
+            vector,
+            workspace_id,
+            limit=top_k,
+            query_text=item.query if use_hybrid else None,
+            collection_name=collection_name,
+            hybrid=use_hybrid,
+            timeout=4,
+        )
+        if executor is None:
+            return asyncio.to_thread(call)
+        return asyncio.get_running_loop().run_in_executor(executor, call)
+
     results = await asyncio.gather(
-        *(
-            asyncio.to_thread(
-                search_embeddings,
-                vector,
-                workspace_id,
-                limit=top_k,
-                query_text=item.query if use_hybrid else None,
-                collection_name=collection_name,
-                hybrid=use_hybrid,
-                timeout=4,
-            )
-            for item, vector in zip(queries, vectors, strict=True)
-        ),
+        *(search(item, vector) for item, vector in zip(queries, vectors, strict=True)),
         return_exceptions=True,
     )
 
     query_results: list[QuerySearchResults] = []
     errors = 0
-    for item, matches in zip(queries, results, strict=True):
+    for query_index, (item, matches) in enumerate(
+        zip(queries, results, strict=True), start=1
+    ):
         if isinstance(matches, BaseException):
             errors += 1
             logger.warning(
@@ -197,7 +237,28 @@ async def search_data_many(
                 item.purpose,
                 type(matches).__name__,
             )
+            if trace_id is not None:
+                logger.info(
+                    "Chat retrieval query failed trace=%s query_index=%d purpose=%s "
+                    "query=%r error=%s",
+                    trace_id,
+                    query_index,
+                    item.purpose,
+                    item.query,
+                    type(matches).__name__,
+                )
             continue
+        if trace_id is not None:
+            logger.info(
+                "Chat retrieval query returned trace=%s query_index=%d purpose=%s "
+                "query=%r matches=%d",
+                trace_id,
+                query_index,
+                item.purpose,
+                item.query,
+                len(matches),
+            )
+            _log_query_hits(trace_id, query_index, matches)
         query_results.append(
             QuerySearchResults(
                 purpose=item.purpose,
@@ -223,7 +284,7 @@ async def search_data_many(
         )
     if not query_results:
         raise RuntimeError("All Qdrant searches failed")
-    if not any(result.matches for result in query_results):
+    if not allow_empty and not any(result.matches for result in query_results):
         logger.info("No results found for chat queries in workspace %s", workspace_id)
         raise NoResultsError(NO_RELATED_DATA_MESSAGE)
     if errors:

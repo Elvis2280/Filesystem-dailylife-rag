@@ -111,6 +111,12 @@ class Settings(BaseSettings):
     OLLAMA_MODEL_AGENT: str = "qwen3.5:9b"
     OLLAMA_TIMEOUT: int = 600
     CHAT_REQUEST_TIMEOUT_SECONDS: int = Field(default=180, gt=0)
+    CHAT_RETRIEVAL_DEBUG: bool = False
+    CHAT_COVERAGE_ENABLED: bool = False
+    CHAT_COVERAGE_MAX_REQUIREMENTS: int = Field(default=30, ge=1, le=60)
+    CHAT_COVERAGE_MAX_SEARCHES: int = Field(default=40, ge=1, le=80)
+    CHAT_COVERAGE_BATCH_SIZE: int = Field(default=6, ge=1, le=12)
+    CHAT_COVERAGE_SEARCH_CONCURRENCY: int = Field(default=4, ge=1, le=8)
     CHAT_STREAM_HEARTBEAT_SECONDS: int = Field(default=10, gt=0)
 
     @model_validator(mode="after")

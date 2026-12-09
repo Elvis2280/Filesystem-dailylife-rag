@@ -66,7 +66,7 @@ async def _run_chat(job: ChatJob) -> None:
         request = ChatRequest(workspace_id=job.workspace_id, message=job.message or "")
         async with async_session() as db:
             await _require_workspace(request, db)
-            answer = await complete_chat(request, db)
+            answer = await complete_chat(request, db, job_id=job.id)
     except HTTPException as exc:
         # Keep internal upstream hosts, diagnostic payloads, and other details in logs.
         logger.warning(

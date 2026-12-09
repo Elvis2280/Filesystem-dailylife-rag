@@ -58,6 +58,18 @@ The private inference dispatcher uses one shared Ollama. It alternates a
 complete chat turn with one document inference call when both queues have
 work. The current document inference call finishes before a queued chat runs.
 
+Set `CHAT_COVERAGE_ENABLED=true` in local Compose or Coolify and recreate the
+inference service to try requirement-aware chat. It is off by default. The
+path keeps a record of each requested detail, checks its evidence, and
+retries unresolved searches within the chat deadline.
+
+The default budgets are 30 requirements, 40 searches per request, six
+queries per embedding batch, and four concurrent Qdrant searches. Override
+them with `CHAT_COVERAGE_MAX_REQUIREMENTS`, `CHAT_COVERAGE_MAX_SEARCHES`,
+`CHAT_COVERAGE_BATCH_SIZE`, and `CHAT_COVERAGE_SEARCH_CONCURRENCY`.
+Use `docker compose logs -f inference` to follow coverage counts and stage
+timings. `CHAT_RETRIEVAL_DEBUG=true` also logs query text and document previews.
+
 For chat that survives reconnects, generate and save a UUIDv4 submission key
 before sending the request:
 

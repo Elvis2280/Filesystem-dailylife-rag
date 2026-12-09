@@ -172,6 +172,8 @@ class OllamaClient:
         response_format: str | dict[str, Any] | None = None,
         *,
         require_complete: bool = False,
+        trace_id: str | None = None,
+        stage: str | None = None,
     ) -> str:
         """Send an async chat request to Ollama with model, prompt, and optional image.
 
@@ -221,13 +223,17 @@ class OllamaClient:
                 payload = response.json()
                 logger.info(
                     "Ollama generation model=%s done_reason=%s load_ns=%s "
-                    "prompt_eval_ns=%s eval_ns=%s output_tokens=%s",
+                    "prompt_eval_ns=%s eval_ns=%s input_tokens=%s output_tokens=%s "
+                    "trace=%s stage=%s",
                     model,
                     payload.get("done_reason"),
                     payload.get("load_duration"),
                     payload.get("prompt_eval_duration"),
                     payload.get("eval_duration"),
+                    payload.get("prompt_eval_count"),
                     payload.get("eval_count"),
+                    trace_id,
+                    stage,
                 )
                 if require_complete and payload.get("done_reason") == "length":
                     raise OllamaOutputLimitError(

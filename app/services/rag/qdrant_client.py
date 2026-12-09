@@ -367,6 +367,8 @@ def search_embeddings(
     except Exception as exc:
         logger.error("Failed to search collection '%s': %s", collection_name, exc)
         raise RuntimeError(f"Qdrant search failed: {exc}") from exc
+    finally:
+        client.close()
 
     return [
         {

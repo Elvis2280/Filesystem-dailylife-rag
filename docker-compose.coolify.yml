@@ -139,7 +139,14 @@ services:
   inference:
     <<: *app_image
     command: ['uvicorn', 'app.api.inference:app', '--host', '0.0.0.0', '--port', '8001', '--workers', '1']
-    environment: *app_environment
+    environment:
+      <<: *app_environment
+      CHAT_RETRIEVAL_DEBUG: ${CHAT_RETRIEVAL_DEBUG:-false}
+      CHAT_COVERAGE_ENABLED: ${CHAT_COVERAGE_ENABLED:-false}
+      CHAT_COVERAGE_MAX_REQUIREMENTS: ${CHAT_COVERAGE_MAX_REQUIREMENTS:-30}
+      CHAT_COVERAGE_MAX_SEARCHES: ${CHAT_COVERAGE_MAX_SEARCHES:-40}
+      CHAT_COVERAGE_BATCH_SIZE: ${CHAT_COVERAGE_BATCH_SIZE:-6}
+      CHAT_COVERAGE_SEARCH_CONCURRENCY: ${CHAT_COVERAGE_SEARCH_CONCURRENCY:-4}
     extra_hosts:
       - 'host.docker.internal:host-gateway'
     depends_on:
