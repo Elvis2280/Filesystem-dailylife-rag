@@ -18,6 +18,7 @@ from app.models.translation import TranslationModel
 from app.models.workspace import WorkspaceModel
 from app.services.ai.model_preferences import ModelRole, get_model_names_sync
 from app.services.format.cleaner_llm import clean_text
+from app.services.ocr.excel_extractor import excel_payload_key, is_native_excel
 from app.services.rag.embedding import embedding
 from app.services.rag.qdrant_client import (
     COLLECTION_NAME,
@@ -26,7 +27,7 @@ from app.services.rag.qdrant_client import (
     delete_page_embeddings,
     upsert_embeddings,
 )
-from app.services.storage.object_storage import get_text
+from app.services.storage.object_storage import get_text, object_exists
 from app.services.storage.events import DocumentCancellationRequested, elapsed_label
 from workers.celery_app import celery_app
 from workers.tasks.file_pipeline import (
@@ -131,6 +132,44 @@ def _chunk_english(
     return chunked
 
 
+def _chunk_excel(
+    markdown: str, document_title: str, worksheet_context: str
+) -> list[tuple[str, str, str]]:
+    """Keep one or more complete cell rows and repeat sheet context."""
+    lines = markdown.splitlines()
+    header_index = next(
+        (i for i, line in enumerate(lines) if line.startswith("| Cell |")), None
+    )
+    if header_index is None:
+        raise ValueError("Native Excel Markdown has no cell table")
+    header = "\n".join(lines[:header_index + 2])
+    rows = lines[header_index + 2:]
+    chunks = []
+    # Keep the values of each original worksheet row together where feasible.
+    groups: list[list[str]] = []
+    previous_row = None
+    for row in rows:
+        match = re.match(r"^\| [A-Z]+(\d+) \|", row)
+        if not match:
+            continue
+        source_row = match.group(1)
+        if source_row != previous_row:
+            groups.append([])
+            previous_row = source_row
+        groups[-1].append(row)
+    batch = []
+    for group in groups:
+        if batch and sum(map(len, batch)) + sum(map(len, group)) > 1000:
+            text = header + "\n" + "\n".join(batch)
+            chunks.append((text, f"Document: {document_title}\n{text}", worksheet_context))
+            batch = []
+        batch.extend(group)
+    if batch:
+        text = header + "\n" + "\n".join(batch)
+        chunks.append((text, f"Document: {document_title}\n{text}", worksheet_context))
+    return chunks
+
+
 @celery_app.task(
     name="workers.tasks.process_save_data",
     bind=True,
@@ -200,6 +239,11 @@ def run_indexing(
                 claimed = True
 
             model_names = get_model_names_sync()
+            native_excel = is_native_excel(document) and object_exists(
+                excel_payload_key(document.workspace_id, document.id, 1)
+            )
+            if native_excel:
+                clean_source_text = False
             cleaning_model = model_names[ModelRole.CLEANING]
             embedding_model = model_names[ModelRole.EMBEDDING]
 
@@ -314,7 +358,7 @@ def run_indexing(
                         japanese_markdown, model_name=cleaning_model
                     )
 
-                if page == 1:
+                if page == 1 and not native_excel:
                     document_title = _extract_document_title(
                         english_markdown,
                         document_title,
@@ -359,7 +403,15 @@ def run_indexing(
                     len(japanese_markdown),
                 )
 
-                chunk_records = _chunk_english(english_markdown, document_title)
+                if native_excel:
+                    worksheet_context = _extract_document_title(
+                        english_markdown, document_title
+                    )
+                    chunk_records = _chunk_excel(
+                        english_markdown, document_title, worksheet_context
+                    )
+                else:
+                    chunk_records = _chunk_english(english_markdown, document_title)
                 if not chunk_records:
                     for collection_name in target_collections:
                         delete_page_embeddings(

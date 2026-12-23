@@ -1,3 +1,4 @@
+# use docling to extract text from pdf, docx, pptx files after conversion to pdf in case pf docx and pptx files.
 import json
 import logging
 import tempfile
@@ -5,8 +6,9 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
-from typing import Iterator
+from collections.abc import Generator
 from uuid import UUID
+from app.services.ocr.pdf_extractor import converter as docling_converter
 
 from celery import Task
 from sqlalchemy import delete, func, select, update
@@ -27,6 +29,7 @@ from app.models.document_split import DocumentSplitModel
 from app.models.workspace import WorkspaceModel
 from app.services.ai.model_preferences import ModelRole, get_model_names_sync
 from app.services.format.format import format_all_markdown
+from app.services.ocr.excel_extractor import is_native_excel
 from app.services.ocr.file_ocr_llm import (
     extract_image_text,
     recover_license_phone_fields,
@@ -37,6 +40,7 @@ from app.services.storage.document_sync import (
     convert_to_pdf,
     ensure_pdf_in_workspace,
     processing_splits,
+    prepare_excel_splits,
     save_ocr_page,
 )
 from app.services.storage.events import (
@@ -54,9 +58,8 @@ from app.services.storage.object_storage import (
 )
 from workers.celery_app import celery_app
 
-
 @contextmanager
-def document_worker_lock(document_id: str) -> Iterator[None]:
+def document_worker_lock(document_id: str) -> Generator[None, None, None]:
     """Hold a session-level lock for the full lifetime of a document job."""
     key = document_lock_key(UUID(document_id))
     with document_lock_engine.connect() as lock_connection:
@@ -67,10 +70,9 @@ def document_worker_lock(document_id: str) -> Iterator[None]:
         finally:
             lock_connection.scalar(select(func.pg_advisory_unlock(key)))
             lock_connection.commit()
-
-
+            
 @contextmanager
-def try_document_worker_lock(document_id: str) -> Iterator[bool]:
+def try_document_worker_lock(document_id: str) -> Generator[bool, None, None]:
     """Try to acquire the document lock without blocking a worker process."""
     key = document_lock_key(UUID(document_id))
     with document_lock_engine.connect() as lock_connection:
@@ -398,195 +400,265 @@ def _run_file_pipeline(
                     FileStatus.FILE_PROCESSING,
                 )
 
-            source = ensure_pdf_in_workspace(document_id, db_session)
-            direct_image = f".{document.file_extension}" in ALLOWED_IMAGE_EXTENSIONS
-            is_pdf = document.mime_type == "application/pdf"
-
-            def make_pdf() -> Document:
+            if is_native_excel(document):
                 progress(
                     FilePipelineStage.PDF_CONVERSION,
-                    "Converting original file to PDF...",
-                    FileStatus.FILE_CONVERSION_STARTED,
-                )
-                if not object_exists(document.storage_key):
-                    raise FileNotFoundError(
-                        f"Original document {document_id} is missing from storage"
-                    )
-                return convert_to_pdf(document_id, db_session)
-
-            def render_missing_pages(
-                page: int | None = None,
-            ) -> list[DocumentSplitModel]:
-                nonlocal source, stage, current_page
-                progress(
-                    FilePipelineStage.IMAGE_CONVERSION,
-                    f"Rendering missing image for page {page}..."
-                    if page
-                    else "Rendering missing PDF pages...",
-                    FileStatus.FILE_CONVERSION_FINISHED,
-                    page,
-                )
-                if not object_exists(source.storage_key):
-                    if source.id == document.id:
-                        raise FileNotFoundError(
-                            f"Original PDF {document_id} is missing from storage"
-                        )
-                    source = make_pdf()
-                stage, current_page = FilePipelineStage.IMAGE_CONVERSION, page
-                return convert_to_images(
-                    document_id,
-                    db_session,
-                    on_render=lambda number, total: progress(
-                        FilePipelineStage.IMAGE_CONVERSION,
-                        f"Page {number} of {total} · Rendering image",
-                        page=number,
-                        total_pages=total,
-                        event_status="image_rendering",
-                    ),
-                )
-
-            if not direct_image and not is_pdf and source.id == document.id:
-                source = make_pdf()
-            else:
-                if direct_image:
-                    message = "The upload is an image. PDF conversion skipped."
-                elif is_pdf:
-                    message = "The upload is already a PDF. Conversion skipped."
-                else:
-                    message = "Reusing the saved converted PDF."
-                progress(
-                    FilePipelineStage.PDF_CONVERSION,
-                    message,
+                    "XLSX: PDF conversion skipped; extracting native cells.",
                     event_status="pdf_conversion_skipped",
                 )
-
-            expected_pages = 1 if direct_image else source.page_count
-            splits = processing_splits(source, db_session)
-            pages = [split.page_number for split in splits]
-            if not direct_image:
-                stage = FilePipelineStage.IMAGE_CONVERSION
-            restore_images = not resume or resume_from.step_number <= stage.step_number
-            if not direct_image and (
-                not expected_pages
-                or pages != list(range(1, expected_pages + 1))
-                or (
-                    restore_images
-                    and any(not object_exists(split.storage_key) for split in splits)
-                )
-            ):
-                splits = render_missing_pages()
-                expected_pages = source.page_count or len(splits)
-            elif not direct_image:
                 progress(
                     FilePipelineStage.IMAGE_CONVERSION,
-                    f"Found {len(splits):,} saved page image records.",
-                    event_status="page_images_reused",
+                    "XLSX: generating PNG previews from native worksheet cells.",
+                    event_status="excel_preview_started",
                 )
-
-            if not expected_pages or [split.page_number for split in splits] != list(
-                range(1, expected_pages + 1)
-            ):
-                raise RuntimeError(f"Invalid page splits for document {document_id}")
-            document.page_count = expected_pages
-            db_session.commit()
-
-            ocr_model = get_model_names_sync()[ModelRole.OCR]
-            with tempfile.TemporaryDirectory(prefix="ocr-inputs-") as temp_dir:
-                for split in splits:
-                    page = split.page_number
-                    stage, current_page = FilePipelineStage.OCR_PROCESSING, page
-                    if resume and _usable_ocr(split.ocr_storage_key):
-                        progress(
-                            FilePipelineStage.OCR_PROCESSING,
-                            f"Page {page} of {expected_pages} · Reusing saved OCR",
-                            page=page,
-                            event_status="ocr_reused",
-                        )
-                        continue
-                    if not object_exists(split.storage_key):
-                        if direct_image:
-                            raise FileNotFoundError(
-                                f"Original image {document_id} is missing from storage"
-                            )
-                        render_missing_pages(page)
-                    progress(
-                        FilePipelineStage.OCR_PROCESSING,
-                        f"Page {page} of {expected_pages} · Reading text from the page image",
-                        FileStatus.OCR_STARTED,
-                        page,
-                    )
-                    suffix = Path(split.filename).suffix or ".png"
-                    image_path = Path(temp_dir) / f"page-{page:04d}{suffix}"
-                    download_file(split.storage_key, image_path)
-
-                    def publish_retry() -> None:
-                        progress(
-                            FilePipelineStage.OCR_PROCESSING,
-                            f"Retrying OCR for page {page} of {expected_pages}...",
-                            FileStatus.OCR_STARTED,
-                            page,
-                        )
-
-                    using_regions = False
-
-                    def publish_region(region: str) -> None:
-                        nonlocal using_regions
-                        if not using_regions:
-                            progress(
-                                FilePipelineStage.OCR_PROCESSING,
-                                f"Page {page} of {expected_pages} · Full-page OCR hit a "
-                                "limit. Reading smaller regions.",
-                                FileStatus.OCR_STARTED,
-                                page,
-                                event_status="ocr_region_fallback",
-                            )
-                            using_regions = True
-                        progress(
-                            FilePipelineStage.OCR_PROCESSING,
-                            f"OCR region {region} on page {page} of {expected_pages}...",
-                            FileStatus.OCR_STARTED,
-                            page,
-                        )
-
-                    ocr_started_at = perf_counter()
-                    text = extract_image_text(
-                        image_path,
-                        model_name=ocr_model,
-                        document_id=document_id,
-                        page_number=page,
-                        on_retry=publish_retry,
-                        on_region=publish_region,
-                    )
-                    text = recover_license_phone_fields(
-                        image_path,
-                        text,
-                        model_name=ocr_model,
-                        document_id=document_id,
-                        page_number=page,
-                        on_recovery=lambda: progress(
-                            FilePipelineStage.OCR_PROCESSING,
-                            f"Page {page} of {expected_pages} · Checking the license contact block",
-                            FileStatus.OCR_STARTED,
-                            page,
-                            event_status="ocr_contact_recovery",
-                        ),
-                    )
-                    save_ocr_page(
-                        str(source.id),
-                        str(document.workspace_id),
-                        page,
-                        text,
-                        db_session,
-                        invalidate_formatted_output=resume,
-                        ocr_started_at=ocr_started_at,
-                    )
-
-            if not resume or document.status == FileStatus.OCR_STARTED.value:
                 progress(
                     FilePipelineStage.OCR_PROCESSING,
-                    f"OCR text is ready for all {expected_pages:,} pages.",
+                    "Extracting workbook with openpyxl; no image OCR.",
+                    FileStatus.OCR_STARTED,
+                    event_status="excel_extraction_started",
+                )
+                splits = prepare_excel_splits(
+                    document,
+                    db_session,
+                    resume=resume,
+                    on_page=lambda number, total: progress(
+                        FilePipelineStage.OCR_PROCESSING,
+                        f"Extracting native Excel segment {number} of {total}",
+                        page=number,
+                        total_pages=total,
+                        event_status="excel_segment_started",
+                    ),
+                )
+                expected_pages = len(splits)
+                docling_pages = set()
+                progress(
+                    FilePipelineStage.OCR_PROCESSING,
+                    f"Native Excel data ready for {expected_pages} logical pages.",
                     FileStatus.OCR_FINISHED,
                 )
+            else:
+                source = ensure_pdf_in_workspace(document_id, db_session)
+                direct_image = f".{document.file_extension}" in ALLOWED_IMAGE_EXTENSIONS
+                is_pdf = document.mime_type == "application/pdf"
+
+                # Use Docling on the converted PDF for native Word and PowerPoint
+                # uploads. Keep is_pdf for the original-file conversion checks.
+                extension = document.file_extension.lower().lstrip(".")
+                use_docling = is_pdf or extension in {"docx", "pptx"}
+
+                def make_pdf() -> Document:
+                    progress(
+                        FilePipelineStage.PDF_CONVERSION,
+                        "Converting original file to PDF...",
+                        FileStatus.FILE_CONVERSION_STARTED,
+                    )
+                    if not object_exists(document.storage_key):
+                        raise FileNotFoundError(
+                            f"Original document {document_id} is missing from storage"
+                        )
+                    return convert_to_pdf(document_id, db_session)
+
+                def render_missing_pages(
+                    page: int | None = None,
+                ) -> list[DocumentSplitModel]:
+                    nonlocal source, stage, current_page
+                    progress(
+                        FilePipelineStage.IMAGE_CONVERSION,
+                        f"Rendering missing image for page {page}..."
+                        if page
+                        else "Rendering missing PDF pages...",
+                        FileStatus.FILE_CONVERSION_FINISHED,
+                        page,
+                    )
+                    if not object_exists(source.storage_key):
+                        if source.id == document.id:
+                            raise FileNotFoundError(
+                                f"Original PDF {document_id} is missing from storage"
+                            )
+                        source = make_pdf()
+                    stage, current_page = FilePipelineStage.IMAGE_CONVERSION, page
+                    return convert_to_images(
+                        document_id,
+                        db_session,
+                        on_render=lambda number, total: progress(
+                            FilePipelineStage.IMAGE_CONVERSION,
+                            f"Page {number} of {total} · Rendering image",
+                            page=number,
+                            total_pages=total,
+                            event_status="image_rendering",
+                        ),
+                    )
+
+                if not direct_image and not is_pdf and source.id == document.id:
+                    source = make_pdf()
+                else:
+                    if direct_image:
+                        message = "The upload is an image. PDF conversion skipped."
+                    elif is_pdf:
+                        message = "The upload is already a PDF. Conversion skipped."
+                    else:
+                        message = "Reusing the saved converted PDF."
+                    progress(
+                        FilePipelineStage.PDF_CONVERSION,
+                        message,
+                        event_status="pdf_conversion_skipped",
+                    )
+
+                expected_pages = 1 if direct_image else source.page_count
+                splits = processing_splits(source, db_session)
+                pages = [split.page_number for split in splits]
+                if not direct_image:
+                    stage = FilePipelineStage.IMAGE_CONVERSION
+                restore_images = not resume or resume_from.step_number <= stage.step_number
+                if not direct_image and (
+                    not expected_pages
+                    or pages != list(range(1, expected_pages + 1))
+                    or (
+                        restore_images
+                        and any(not object_exists(split.storage_key) for split in splits)
+                    )
+                ):
+                    splits = render_missing_pages()
+                    expected_pages = source.page_count or len(splits)
+                elif not direct_image:
+                    progress(
+                        FilePipelineStage.IMAGE_CONVERSION,
+                        f"Found {len(splits):,} saved page image records.",
+                        event_status="page_images_reused",
+                    )
+
+                if not expected_pages or [split.page_number for split in splits] != list(
+                    range(1, expected_pages + 1)
+                ):
+                    raise RuntimeError(f"Invalid page splits for document {document_id}")
+                document.page_count = expected_pages
+                db_session.commit()
+
+                ocr_model = get_model_names_sync()[ModelRole.OCR]
+                docling_pages: set[int] = set()
+                with tempfile.TemporaryDirectory(prefix="ocr-inputs-") as temp_dir:
+                    docling_document = None
+                    for split in splits:
+                        page = split.page_number
+                        stage, current_page = FilePipelineStage.OCR_PROCESSING, page
+                        if resume and _usable_ocr(split.ocr_storage_key):
+                            progress(
+                                FilePipelineStage.OCR_PROCESSING,
+                                f"Page {page} of {expected_pages} · Reusing saved OCR",
+                                page=page,
+                                event_status="ocr_reused",
+                            )
+                            continue
+                        if use_docling:
+                            progress(
+                                FilePipelineStage.OCR_PROCESSING,
+                                f"Page {page} of {expected_pages} · Extracting text with Docling",
+                                FileStatus.OCR_STARTED,
+                                page,
+                            )
+                            ocr_started_at = perf_counter()
+    
+                            if docling_document is None:
+                                pdf_path = Path(temp_dir) / "source.pdf"
+                                download_file(source.storage_key, pdf_path)
+                                docling_document = docling_converter.convert(pdf_path).document
+    
+                            text = docling_document.export_to_markdown(page_no=page).strip()
+                            save_ocr_page(
+                                str(source.id),
+                                str(document.workspace_id),
+                                page,
+                                text,
+                                db_session,
+                                invalidate_formatted_output=resume,
+                                ocr_started_at=ocr_started_at,
+                            )
+                            docling_pages.add(page)
+                            continue
+                        if not object_exists(split.storage_key):
+                            if direct_image:
+                                raise FileNotFoundError(
+                                    f"Original image {document_id} is missing from storage"
+                                )
+                            render_missing_pages(page)
+                        progress(
+                            FilePipelineStage.OCR_PROCESSING,
+                            f"Page {page} of {expected_pages} · Reading text from the page image",
+                            FileStatus.OCR_STARTED,
+                            page,
+                        )
+                        suffix = Path(split.filename).suffix or ".png"
+                        image_path = Path(temp_dir) / f"page-{page:04d}{suffix}"
+                        download_file(split.storage_key, image_path)
+
+                        def publish_retry() -> None:
+                            progress(
+                                FilePipelineStage.OCR_PROCESSING,
+                                f"Retrying OCR for page {page} of {expected_pages}...",
+                                FileStatus.OCR_STARTED,
+                                page,
+                            )
+
+                        using_regions = False
+
+                        def publish_region(region: str) -> None:
+                            nonlocal using_regions
+                            if not using_regions:
+                                progress(
+                                    FilePipelineStage.OCR_PROCESSING,
+                                    f"Page {page} of {expected_pages} · Full-page OCR hit a "
+                                    "limit. Reading smaller regions.",
+                                    FileStatus.OCR_STARTED,
+                                    page,
+                                    event_status="ocr_region_fallback",
+                                )
+                                using_regions = True
+                            progress(
+                                FilePipelineStage.OCR_PROCESSING,
+                                f"OCR region {region} on page {page} of {expected_pages}...",
+                                FileStatus.OCR_STARTED,
+                                page,
+                            )
+
+                        ocr_started_at = perf_counter()
+                        text = extract_image_text(
+                            image_path,
+                            model_name=ocr_model,
+                            document_id=document_id,
+                            page_number=page,
+                            on_retry=publish_retry,
+                            on_region=publish_region,
+                        )
+                        text = recover_license_phone_fields(
+                            image_path,
+                            text,
+                            model_name=ocr_model,
+                            document_id=document_id,
+                            page_number=page,
+                            on_recovery=lambda: progress(
+                                FilePipelineStage.OCR_PROCESSING,
+                                f"Page {page} of {expected_pages} · Checking the license contact block",
+                                FileStatus.OCR_STARTED,
+                                page,
+                                event_status="ocr_contact_recovery",
+                            ),
+                        )
+                        save_ocr_page(
+                            str(source.id),
+                            str(document.workspace_id),
+                            page,
+                            text,
+                            db_session,
+                            invalidate_formatted_output=resume,
+                            ocr_started_at=ocr_started_at,
+                        )
+
+                if not resume or document.status == FileStatus.OCR_STARTED.value:
+                    progress(
+                        FilePipelineStage.OCR_PROCESSING,
+                        f"OCR text is ready for all {expected_pages:,} pages.",
+                        FileStatus.OCR_FINISHED,
+                    )
 
             def formatting_page(page: int) -> None:
                 nonlocal stage, current_page
@@ -611,6 +683,7 @@ def _run_file_pipeline(
                 document_id,
                 db_session,
                 resume=resume,
+                docling_pages=docling_pages,
                 on_page=formatting_page,
                 total_pages=expected_pages,
                 on_progress=formatting_progress,

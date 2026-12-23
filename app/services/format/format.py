@@ -1,3 +1,4 @@
+import json
 import logging
 from collections.abc import Callable
 from pathlib import PurePosixPath
@@ -16,6 +17,9 @@ from app.models.translation import TranslationModel
 from app.services.ai.model_preferences import ModelRole, get_model_names_sync
 from app.services.format.format_llm import format_markdown
 from app.services.language.translation import translate_content
+from app.services.ocr.excel_extractor import (
+    excel_payload_key, is_native_excel, render_markdown, translate_excel_payload, translate_page,
+)
 from app.services.storage.events import (
     DocumentCancellationRequested,
     commit_document_events,
@@ -93,6 +97,7 @@ def format_all_markdown(
     on_work: Callable[[int], None] | None = None,
     total_pages: int | None = None,
     on_progress: Callable[[FilePipelineStage, int, str, str], None] | None = None,
+    docling_pages: set[int] | None = None,
 ) -> None:
     splits = _splits_for_document(document_id, db_session)
     if not splits:
@@ -101,6 +106,8 @@ def format_all_markdown(
     formatting_model = model_names[ModelRole.FORMATTING]
     translation_model = model_names[ModelRole.TRANSLATION]
     root_id = UUID(document_id)
+    root_document = db_session.get(Document, root_id)
+    native_excel = root_document is not None and is_native_excel(root_document)
 
     for split in splits:
         page = split.page_number
@@ -150,6 +157,12 @@ def format_all_markdown(
         if on_work is not None:
             on_work(split.page_number)
         page_text = get_text(split.ocr_storage_key)
+        page_is_docling_markdown = docling_pages is not None and page in docling_pages
+        excel_page = None
+        if native_excel and split.document_id == root_id:
+            payload_key = excel_payload_key(split.workspace_id, root_id, page)
+            # Fail explicitly if a native split's source data is missing; never OCR a preview.
+            excel_page = json.loads(get_text(payload_key))
         page_label = f"Page {page} of {total_pages}" if total_pages else f"Page {page}"
 
         if pending_languages:
@@ -159,17 +172,25 @@ def format_all_markdown(
                 "language_check_started",
             )
         needs_translation = {
-            language: _should_translate(page_text, language)
+            language: excel_page is not None or _should_translate(page_text, language)
             for language in pending_languages
         }
         if needs_markdown:
             report(
                 FilePipelineStage.CREATING_MARKDOWN_FILES,
-                "Formatting the original text as Markdown",
+                "Saving native Excel Markdown"
+                if excel_page is not None
+                else "Saving Docling Markdown"
+                if page_is_docling_markdown
+                else "Formatting the original text as Markdown",
                 "markdown_started",
             )
             started_at = perf_counter()
-            original_markdown = format_markdown(page_text, model_name=formatting_model)
+            original_markdown = (
+                render_markdown(excel_page) if excel_page is not None
+                else page_text if page_is_docling_markdown
+                else format_markdown(page_text, model_name=formatting_model)
+            )
             original_key = markdown_object_key(
                 workspace_id, document_id, split.page_number
             )
@@ -213,14 +234,32 @@ def format_all_markdown(
             )
             started_at = perf_counter()
             try:
-                translated_text = (
-                    translate_content(page_text, language, model_name=translation_model)
-                    if needs_translation[language]
-                    else page_text
-                )
-                translated_markdown = format_markdown(
-                    translated_text, model_name=formatting_model
-                )
+                incomplete_cells: list[str] = []
+                if excel_page is not None:
+                    translated_markdown = translate_page(
+                        excel_page,
+                        should_translate=lambda value: _should_translate(value, language),
+                        translate=lambda payload: translate_excel_payload(
+                            payload, language.value, translation_model
+                        ),
+                        on_incomplete=incomplete_cells.extend,
+                    )
+                else:
+                    translated_text = (
+                        translate_content(page_text, language, model_name=translation_model)
+                        if needs_translation[language]
+                        else page_text
+                    )
+                    translated_markdown = (
+                        translated_text
+                        if page_is_docling_markdown
+                        else format_markdown(translated_text, model_name=formatting_model)
+                    )
+                    # translated_markdown = (
+                    #     page_text
+                    #     if page_is_docling_markdown and not needs_translation[language]
+                    #     else format_markdown(translated_text, model_name=formatting_model)
+                    # )
                 object_key = translation_object_key(
                     workspace_id,
                     document_id,
@@ -236,7 +275,11 @@ def format_all_markdown(
                     db_session,
                     total_pages=total_pages,
                     started_at=started_at,
+                    incomplete_cells=incomplete_cells,
                 )
+                if incomplete_cells:
+                    logger.warning("Excel page %s language %s: incomplete translation for %s",
+                                   page, language.value, ", ".join(incomplete_cells))
             except DocumentCancellationRequested:
                 raise
             except Exception as exc:
@@ -282,6 +325,7 @@ def _save_translation(
     *,
     total_pages: int | None = None,
     started_at: float | None = None,
+    incomplete_cells: list[str] | None = None,
 ) -> TranslationModel:
     translation = db_session.execute(
         select(TranslationModel).where(
@@ -307,7 +351,8 @@ def _save_translation(
     translation.file_type = "text/markdown"
     translation.size = size
     translation.status = "completed"
-    translation.last_error = None
+    translation.last_error = (("Original text retained for: " + ", ".join(incomplete_cells))[:2000]
+                              if incomplete_cells else None)
     translation.attempt_count = (translation.attempt_count or 0) + 1
     db_session.add(translation)
     db_session.flush()
@@ -327,11 +372,13 @@ def _save_translation(
             workspace_id=split.workspace_id,
             document_split_id=split.id,
             translation_id=translation.id,
-            status="translation_completed",
+            status="translation_partial" if incomplete_cells else "translation_completed",
             stage=FilePipelineStage.TRANSLATION.value,
             step=FilePipelineStage.TRANSLATION.step,
             message=(
                 f"{page_label} · {_language_label(language)} output saved{elapsed}"
+                + (f" (partial: original text retained for {', '.join(incomplete_cells)})"
+                   if incomplete_cells else "")
             ),
             page_number=split.page_number,
             total_pages=total_pages,

@@ -485,3 +485,116 @@ def cleanup_pipeline_temp(workspace_id: str, root_document_id: str) -> None:
     )
     if temp_dir.exists():
         shutil.rmtree(temp_dir)
+
+
+def prepare_excel_splits(
+    document: Document,
+    db_session: Session,
+    *,
+    resume: bool = False,
+    on_page: Callable[[int, int], None] | None = None,
+) -> list[DocumentSplitModel]:
+    """Store PNG previews in the ordinary pages path and native JSON separately."""
+    from app.services.ocr.excel_extractor import (
+        encode_page,
+        excel_payload_key,
+        extract_excel_pages,
+        render_markdown,
+        render_preview_png,
+    )
+    from app.services.storage.object_storage import get_text
+
+    # Older Excel documents can have child PDF splits. Mixing them with native
+    # splits would make the current formatting/indexing query ambiguous.
+    old_pdf = db_session.scalar(
+        select(Document.id).where(
+            Document.parent_document_id == document.id,
+            Document.file_role == "converted_pdf",
+        )
+    )
+    if old_pdf is not None:
+        raise RuntimeError(
+            "This XLSX has legacy PDF-derived artifacts. Use the existing "
+            "replacement upload workflow to rebuild it with native extraction."
+        )
+
+    with tempfile.TemporaryDirectory(prefix="excel-native-") as directory:
+        workbook_path = Path(directory) / "source.xlsx"
+        download_file(document.storage_key, workbook_path)
+        pages = list(extract_excel_pages(workbook_path))
+
+    if not pages:
+        raise ValueError("Excel workbook contains no worksheets.")
+
+    existing = {
+        split.page_number: split
+        for split in db_session.scalars(
+            select(DocumentSplitModel).where(
+                DocumentSplitModel.document_id == document.id
+            )
+        )
+    }
+    if set(existing) - set(range(1, len(pages) + 1)):
+        raise RuntimeError("Unexpected existing Excel splits; use replacement upload.")
+
+    document.page_count = len(pages)
+    require_active_document(db_session, document.id)
+    db_session.commit()
+    splits = []
+    for index, page in enumerate(pages, 1):
+        if on_page:
+            on_page(index, len(pages))
+        require_active_document(db_session, document.id)
+        key = excel_payload_key(document.workspace_id, document.id, index)
+        image_key = split_object_key(document.workspace_id, document.id, document.id, index)
+        filename = f"page-{index:04d}.png"
+        payload = encode_page(page)
+        markdown = render_markdown(page)
+        split = existing.get(index)
+
+        if split is not None and (
+            split.storage_key != image_key or split.file_type != "image/png"
+        ):
+            raise RuntimeError("Existing Excel split uses the old JSON page format; use replacement upload.")
+
+        same = False
+        if resume and split is not None and object_exists(key):
+            same = get_text(key) == payload
+        reusable = (
+            same and object_exists(image_key) and split.ocr_storage_key and object_exists(split.ocr_storage_key)
+            and get_text(split.ocr_storage_key) == markdown
+        )
+        if reusable:
+            splits.append(split)
+            continue
+
+        put_text(payload, key, "application/json")
+        with tempfile.TemporaryDirectory(prefix="excel-preview-") as directory:
+            image_path = Path(directory) / filename
+            render_preview_png(page, image_path)
+            size = image_path.stat().st_size
+            put_file(image_path, image_key, "image/png")
+        require_active_document(db_session, document.id)
+        split = split or DocumentSplitModel(
+            workspace_id=document.workspace_id,
+            document_id=document.id,
+            page_number=index,
+            filename=filename,
+            storage_key=image_key,
+            file_type="image/png",
+            size=size,
+        )
+        split.size = size
+        split.status = "image_ready"  # Compatibility with existing page stages.
+        db_session.add(split)
+        db_session.flush()
+        db_session.commit()
+        # Existing persistence helper invalidates dependent translations if
+        # extraction must be rebuilt. The OCR field now holds native Markdown.
+        split = save_ocr_page(
+            str(document.id), str(document.workspace_id), index, markdown,
+            db_session, invalidate_formatted_output=resume,
+        )
+        splits.append(split)
+
+    return splits
